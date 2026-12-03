@@ -474,7 +474,7 @@ final class Core: ObservableObject {
 
     private func setupSession() {
         let s = AVAudioSession.sharedInstance()
-        let opts: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
+        let opts: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker, .mixWithOthers, .duckOthers]
         if s.category != .playAndRecord || s.categoryOptions != opts {
             try? s.setCategory(.playAndRecord, mode: .default, options: opts)
         }
@@ -492,16 +492,36 @@ final class Core: ObservableObject {
         }
     }
 
+    private func postLog(_ m: String) async {
+        guard logCount < 30, !slack.channelId.isEmpty else { return }
+        logCount += 1
+        let bg = UIApplication.shared.applicationState == .background ? "bg" : "fg"
+        _ = try? await slack.call("chat.postMessage", ["channel": slack.channelId, "text": "IPHONE-VOICE log: " + bg + " " + m])
+    }
+    private var logCount = 0
+
     private func playFile(_ url: URL) async {
         do {
+            let sess = AVAudioSession.sharedInstance()
+            var activated = false
+            for _ in 0..<6 {
+                setupSession()
+                do { try sess.setActive(true); activated = true; break } catch {
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                }
+            }
+            if !activated { await postLog("playback: setActive failed") }
             let p = try AVAudioPlayer(contentsOf: url)
             p.delegate = doneDelegate
             player = p
+            var played = true
             await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
                 doneDelegate.cont = c
-                if !p.play() { doneDelegate.finish() }
+                if !p.play() { played = false; doneDelegate.finish() }
             }
+            if !played { await postLog("playback: play() returned false") }
         } catch {
+            await postLog("playback error: " + error.localizedDescription)
             status = "שגיאת השמעה: " + error.localizedDescription
             await say("לא הצלחתי להשמיע את התשובה")
         }
