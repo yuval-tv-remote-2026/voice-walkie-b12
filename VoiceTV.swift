@@ -2,6 +2,7 @@ import SwiftUI
 import AVFoundation
 import WebKit
 import Speech
+import AppIntents
 
 // No workspace identifiers live in the source. After the in-app login the
 // workspace domain, own user id and target channel are discovered and stored
@@ -15,6 +16,36 @@ struct VoiceTVApp: App {
         WindowGroup {
             ContentView(core: core)
         }
+    }
+}
+
+extension Notification.Name {
+    static let startListeningShortcut = Notification.Name("startListeningShortcut")
+}
+
+// Siri / App Shortcuts: opens the app straight into listening, hands-free.
+struct StartListeningIntent: AppIntent {
+    static var title: LocalizedStringResource = "התחל להקשיב"
+    static var openAppWhenRun: Bool = true
+    func perform() async throws -> some IntentResult {
+        await MainActor.run {
+            NotificationCenter.default.post(name: .startListeningShortcut, object: nil)
+        }
+        return .result()
+    }
+}
+
+struct VoiceTVShortcuts: AppShortcutsProvider {
+    static var appShortcuts: [AppShortcut] {
+        AppShortcut(
+            intent: StartListeningIntent(),
+            phrases: [
+                "Start listening in \(.applicationName)",
+                "Talk to \(.applicationName)"
+            ],
+            shortTitle: "התחל להקשיב",
+            systemImageName: "mic.fill"
+        )
     }
 }
 
@@ -412,6 +443,7 @@ final class Core: ObservableObject {
     private var player: AVAudioPlayer?
     private let listener = Listener()
     private var keepAlive: AVAudioPlayer?
+    private var chimePlayer: AVAudioPlayer?
 
     // Silent looping audio keeps the audio session active so iOS does not suspend the app in the background.
     private func ensureKeepAlive() {
@@ -445,6 +477,9 @@ final class Core: ObservableObject {
                     if self.running { try? self.listener.start() }
                 }
             }
+        }
+        NotificationCenter.default.addObserver(forName: .startListeningShortcut, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.start() }
         }
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
@@ -569,33 +604,40 @@ final class Core: ObservableObject {
             do {
                 stage = "record"
                 guard let clip = try await recordTurn() else { continue }
-                stage = "upload"
-                status = "שולח"
+                stage = "transcribe"
+                status = "מתמלל"
                 let turn = String(Int(Date().timeIntervalSince1970), radix: 36)
-                let since = Date().timeIntervalSince1970 - 2
                 heardText = ""; replyText = ""; slack.lastHeard = ""
                 cancelled = false; currentTurn = turn; canCancel = false
-                do {
-                    let copy = FileManager.default.temporaryDirectory.appendingPathComponent("stt-" + turn + ".m4a")
-                    try? FileManager.default.removeItem(at: copy)
-                    if (try? FileManager.default.copyItem(at: clip, to: copy)) != nil {
-                        Task { @MainActor in
-                            let (txt, why) = await self.transcribe(copy)
-                            try? FileManager.default.removeItem(at: copy)
-                            guard self.currentTurn == turn, !self.cancelled else { return }
-                            let sl = self.slack
-                            if let t = txt, !t.isEmpty {
-                                _ = try? await sl.call("chat.postMessage", ["channel": sl.channelId, "text": "APPLE: " + turn + " " + t])
-                                if self.heardText.isEmpty { self.heardText = t }
-                            } else {
-                                _ = try? await sl.call("chat.postMessage", ["channel": sl.channelId, "text": "APPLE-FAIL: " + turn + " " + why])
-                            }
-                            if self.status == "מחכה לתשובה", UIApplication.shared.applicationState != .background { self.canCancel = true }
-                        }
-                    }
+                let sttURL = FileManager.default.temporaryDirectory.appendingPathComponent("stt-" + turn + ".m4a")
+                try? FileManager.default.removeItem(at: sttURL)
+                var heard: String? = nil
+                var whyFail = "copy failed"
+                if (try? FileManager.default.copyItem(at: clip, to: sttURL)) != nil {
+                    let r = await transcribe(sttURL)
+                    try? FileManager.default.removeItem(at: sttURL)
+                    heard = r.0; whyFail = r.1
                 }
+                guard currentTurn == turn, !cancelled else { try? FileManager.default.removeItem(at: clip); continue }
+                let since = Date().timeIntervalSince1970 - 2
+                if let t = heard, !t.isEmpty {
+                    _ = try? await slack.call("chat.postMessage", ["channel": slack.channelId, "text": "APPLE: " + turn + " " + t])
+                    if heardText.isEmpty { heardText = t }
+                } else {
+                    // No text: the turn is not sent at all, only logged and signalled.
+                    _ = try? await slack.call("chat.postMessage", ["channel": slack.channelId, "text": "APPLE-FAIL: " + turn + " " + whyFail])
+                    try? FileManager.default.removeItem(at: clip)
+                    playFail()
+                    failures = 0
+                    setupSession()
+                    status = "מקשיב"
+                    continue
+                }
+                stage = "upload"
+                status = "שולח"
                 let sendURL = Core.makeWav(clip) ?? clip
                 let fileId = try await slack.upload(sendURL, turn: turn)
+                playDing()
                 try? FileManager.default.removeItem(at: clip)
                 if sendURL != clip { try? FileManager.default.removeItem(at: sendURL) }
                 status = "מחכה לתשובה"
@@ -666,7 +708,49 @@ final class Core: ObservableObject {
         return nil
     }
 
+    // Short two-tone chime: the turn went out. Only turns with text are sent, so a ding means sent.
+    private func playDing() { playChime([(987.77, 0.0), (1318.51, 0.14)]) }
+
+    // Low descending tone: the turn was recorded but has no text, so it was not sent.
+    private func playFail() { playChime([(392.0, 0.0), (311.13, 0.22)]) }
+
+    private func playChime(_ tones: [(Double, Double)]) {
+        let sr = 44100
+        let total = sr * 4 / 5
+        var samples = [Int16](repeating: 0, count: total)
+        for i in 0..<total {
+            let t = Double(i) / Double(sr)
+            var v = 0.0
+            for (f, at) in tones {
+                if t >= at { let t2 = t - at; v += sin(2 * Double.pi * f * t2) * exp(-t2 * 5.5) * (at > 0 ? 0.85 : 1.0) }
+            }
+            samples[i] = Int16(max(-1.0, min(1.0, v * 0.5)) * 32767)
+        }
+        var d = Data()
+        func u32(_ v: UInt32) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 4)) }
+        func u16(_ v: UInt16) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 2)) }
+        d.append("RIFF".data(using: .ascii)!); u32(UInt32(36 + total * 2)); d.append("WAVEfmt ".data(using: .ascii)!)
+        u32(16); u16(1); u16(1); u32(UInt32(sr)); u32(UInt32(sr * 2)); u16(2); u16(16)
+        d.append("data".data(using: .ascii)!); u32(UInt32(total * 2))
+        d.append(samples.withUnsafeBytes { Data($0) })
+        if let p = try? AVAudioPlayer(data: d, fileTypeHint: "wav") {
+            p.volume = 1
+            p.prepareToPlay()
+            p.play()
+            chimePlayer = p
+        }
+    }
+
     func transcribe(_ url: URL) async -> (String?, String) {
+        let (t, why) = await transcribeOnce(url, forceServer: false)
+        if t != nil { return (t, why) }
+        // On-device recognition (used in the background) fails often; retry once via the server.
+        let (t2, why2) = await transcribeOnce(url, forceServer: true)
+        if t2 != nil { return (t2, why2) }
+        return (nil, why + " | retry: " + why2)
+    }
+
+    func transcribeOnce(_ url: URL, forceServer: Bool) async -> (String?, String) {
         let st: SFSpeechRecognizerAuthorizationStatus = await withCheckedContinuation { (c: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
             SFSpeechRecognizer.requestAuthorization { st in c.resume(returning: st) }
         }
@@ -677,7 +761,7 @@ final class Core: ObservableObject {
         req.shouldReportPartialResults = false
         let bgNow = UIApplication.shared.applicationState == .background
         var mode = "server"
-        if bgNow && rec.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true; mode = "ondevice" }
+        if !forceServer && bgNow && rec.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true; mode = "ondevice" }
         let m = mode
         return await withCheckedContinuation { (c: CheckedContinuation<(String?, String), Never>) in
             var done = false
