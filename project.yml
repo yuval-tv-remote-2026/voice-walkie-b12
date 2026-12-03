@@ -9,6 +9,7 @@ targets:
     platform: iOS
     sources:
       - VoiceTV.swift
+      - Assets.xcassets
     info:
       path: Info.plist
       properties:
@@ -27,3 +28,4 @@ targets:
         MARKETING_VERSION: "1.0"
         CURRENT_PROJECT_VERSION: "1"
         CODE_SIGNING_ALLOWED: "NO"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
