@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import WebKit
+import Speech
 
 // No workspace identifiers live in the source. After the in-app login the
 // workspace domain, own user id and target channel are discovered and stored
@@ -395,6 +396,9 @@ final class Listener: @unchecked Sendable {
 @MainActor
 final class Core: ObservableObject {
     @Published var status: String = "מוכן"
+    @Published var canCancel: Bool = false
+    private var cancelled = false
+    private var currentTurn = ""
     @Published var heardText: String = ""
     @Published var replyText: String = ""
     @Published var needLogin: Bool = false
@@ -576,11 +580,28 @@ final class Core: ObservableObject {
                 let turn = String(Int(Date().timeIntervalSince1970), radix: 36)
                 let since = Date().timeIntervalSince1970 - 2
                 heardText = ""; replyText = ""; slack.lastHeard = ""
+                cancelled = false; currentTurn = turn; canCancel = false
+                if UIApplication.shared.applicationState != .background {
+                    let copy = FileManager.default.temporaryDirectory.appendingPathComponent("stt-" + turn + ".m4a")
+                    try? FileManager.default.removeItem(at: copy)
+                    if (try? FileManager.default.copyItem(at: clip, to: copy)) != nil {
+                        Task { @MainActor in
+                            let txt = await self.transcribe(copy)
+                            try? FileManager.default.removeItem(at: copy)
+                            if self.currentTurn == turn, !self.cancelled, let t = txt, !t.isEmpty, self.heardText.isEmpty {
+                                self.heardText = t
+                            }
+                            if self.currentTurn == turn, !self.cancelled, self.status == "מחכה לתשובה", UIApplication.shared.applicationState != .background { self.canCancel = true }
+                        }
+                    }
+                }
                 let fileId = try await slack.upload(clip, turn: turn)
                 try? FileManager.default.removeItem(at: clip)
                 status = "מחכה לתשובה"
+                if UIApplication.shared.applicationState != .background { canCancel = true }
                 stage = "reply"
                 await waitForReply(since: since)
+                canCancel = false
                 stage = "cleanup"
                 _ = try? await slack.call("files.delete", ["file": fileId])
                 failures = 0
@@ -642,12 +663,50 @@ final class Core: ObservableObject {
         return nil
     }
 
+    func transcribe(_ url: URL) async -> String? {
+        let ok: Bool = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+            SFSpeechRecognizer.requestAuthorization { st in c.resume(returning: st == .authorized) }
+        }
+        guard ok, let rec = SFSpeechRecognizer(locale: Locale(identifier: "he-IL")), rec.isAvailable else { return nil }
+        let req = SFSpeechURLRecognitionRequest(url: url)
+        req.shouldReportPartialResults = false
+        return await withCheckedContinuation { (c: CheckedContinuation<String?, Never>) in
+            var done = false
+            var task: SFSpeechRecognitionTask?
+            task = rec.recognitionTask(with: req) { result, error in
+                if done { return }
+                if let r = result, r.isFinal {
+                    done = true
+                    c.resume(returning: r.bestTranscription.formattedString)
+                } else if error != nil {
+                    done = true
+                    c.resume(returning: nil)
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
+                if !done { done = true; task?.cancel(); c.resume(returning: nil) }
+            }
+        }
+    }
+
+    func cancelTurn() {
+        guard !cancelled, !currentTurn.isEmpty else { return }
+        cancelled = true
+        canCancel = false
+        replyText = ""
+        status = "בוטל"
+        let t = currentTurn
+        let sl = slack
+        Task { _ = try? await sl.call("chat.postMessage", ["channel": sl.channelId, "text": "CANCEL: " + t]) }
+    }
+
     private func waitForReply(since: Double) async {
         let start = Date()
-        while running && !Task.isCancelled && Date().timeIntervalSince(start) < 75 {
+        while running && !cancelled && !Task.isCancelled && Date().timeIntervalSince(start) < 75 {
             do {
                 let found = try await slack.findReply(since: since, ignoring: seenReplies)
                 if !slack.lastHeard.isEmpty { heardText = slack.lastHeard }
+                if cancelled { if let r = found { seenReplies.insert(r.ts) }; return }
                 if let r = found {
                     seenReplies.insert(r.ts)
                     var shown = r.text
@@ -679,7 +738,7 @@ final class Core: ObservableObject {
             }
             try? await Task.sleep(nanoseconds: 1_500_000_000)
         }
-        if running { await say("אין תשובה") }
+        if running && !cancelled { await say("אין תשובה") }
     }
 }
 
@@ -783,6 +842,13 @@ struct ContentView: View {
                             .padding(14)
                             .background(Color.white.opacity(0.12))
                             .cornerRadius(18)
+                        }
+                        if core.canCancel {
+                            Button(action: { core.cancelTurn() }) {
+                                Text("ביטול").font(.headline).foregroundColor(.white)
+                                    .padding(.horizontal, 28).padding(.vertical, 10)
+                                    .background(Color.red.opacity(0.85)).cornerRadius(20)
+                            }
                         }
                         if !core.replyText.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
