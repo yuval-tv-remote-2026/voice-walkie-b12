@@ -108,7 +108,7 @@ final class Slack {
     // Uploads the voice clip into the channel. Returns the Slack file id.
     func upload(_ fileURL: URL, turn: String) async throws -> String {
         let data = try Data(contentsOf: fileURL)
-        let r1 = try await call("files.getUploadURLExternal", ["filename": "iphone-voice-" + turn + ".m4a", "length": String(data.count)])
+        let r1 = try await call("files.getUploadURLExternal", ["filename": "iphone-voice-" + turn + "." + fileURL.pathExtension, "length": String(data.count)])
         guard (r1["ok"] as? Bool) == true,
               let uploadURL = r1["upload_url"] as? String,
               let fileId = r1["file_id"] as? String else {
@@ -582,26 +582,29 @@ final class Core: ObservableObject {
                 let since = Date().timeIntervalSince1970 - 2
                 heardText = ""; replyText = ""; slack.lastHeard = ""
                 cancelled = false; currentTurn = turn; canCancel = false
-                if UIApplication.shared.applicationState != .background {
+                do {
                     let copy = FileManager.default.temporaryDirectory.appendingPathComponent("stt-" + turn + ".m4a")
                     try? FileManager.default.removeItem(at: copy)
                     if (try? FileManager.default.copyItem(at: clip, to: copy)) != nil {
                         Task { @MainActor in
-                            let txt = await self.transcribe(copy)
+                            let (txt, why) = await self.transcribe(copy)
                             try? FileManager.default.removeItem(at: copy)
-                            if self.currentTurn == turn, !self.cancelled, let t = txt, !t.isEmpty {
-                                let sl = self.slack
+                            guard self.currentTurn == turn, !self.cancelled else { return }
+                            let sl = self.slack
+                            if let t = txt, !t.isEmpty {
                                 _ = try? await sl.call("chat.postMessage", ["channel": sl.channelId, "text": "APPLE: " + turn + " " + t])
+                                if self.heardText.isEmpty { self.heardText = t }
+                            } else {
+                                _ = try? await sl.call("chat.postMessage", ["channel": sl.channelId, "text": "APPLE-FAIL: " + turn + " " + why])
                             }
-                            if self.currentTurn == turn, !self.cancelled, let t = txt, !t.isEmpty, self.heardText.isEmpty {
-                                self.heardText = t
-                            }
-                            if self.currentTurn == turn, !self.cancelled, self.status == "מחכה לתשובה", UIApplication.shared.applicationState != .background { self.canCancel = true }
+                            if self.status == "מחכה לתשובה", UIApplication.shared.applicationState != .background { self.canCancel = true }
                         }
                     }
                 }
-                let fileId = try await slack.upload(clip, turn: turn)
+                let sendURL = Core.makeWav(clip) ?? clip
+                let fileId = try await slack.upload(sendURL, turn: turn)
                 try? FileManager.default.removeItem(at: clip)
+                if sendURL != clip { try? FileManager.default.removeItem(at: sendURL) }
                 status = "מחכה לתשובה"
                 if UIApplication.shared.applicationState != .background { canCancel = true }
                 stage = "reply"
@@ -670,30 +673,69 @@ final class Core: ObservableObject {
         return nil
     }
 
-    func transcribe(_ url: URL) async -> String? {
-        let ok: Bool = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
-            SFSpeechRecognizer.requestAuthorization { st in c.resume(returning: st == .authorized) }
+    func transcribe(_ url: URL) async -> (String?, String) {
+        let st: SFSpeechRecognizerAuthorizationStatus = await withCheckedContinuation { (c: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
+            SFSpeechRecognizer.requestAuthorization { st in c.resume(returning: st) }
         }
-        guard ok, let rec = SFSpeechRecognizer(locale: Locale(identifier: "he-IL")), rec.isAvailable else { return nil }
+        guard st == .authorized else { return (nil, "not-authorized status=" + String(st.rawValue)) }
+        guard let rec = SFSpeechRecognizer(locale: Locale(identifier: "he-IL")) else { return (nil, "no he-IL recognizer") }
+        guard rec.isAvailable else { return (nil, "recognizer unavailable") }
         let req = SFSpeechURLRecognitionRequest(url: url)
         req.shouldReportPartialResults = false
-        return await withCheckedContinuation { (c: CheckedContinuation<String?, Never>) in
+        let bgNow = UIApplication.shared.applicationState == .background
+        var mode = "server"
+        if bgNow && rec.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true; mode = "ondevice" }
+        let m = mode
+        return await withCheckedContinuation { (c: CheckedContinuation<(String?, String), Never>) in
             var done = false
             var task: SFSpeechRecognitionTask?
             task = rec.recognitionTask(with: req) { result, error in
                 if done { return }
                 if let r = result, r.isFinal {
                     done = true
-                    c.resume(returning: r.bestTranscription.formattedString)
-                } else if error != nil {
+                    let t = r.bestTranscription.formattedString
+                    c.resume(returning: (t.isEmpty ? nil : t, t.isEmpty ? "empty result " + m : "ok"))
+                } else if let e = error as NSError? {
                     done = true
-                    c.resume(returning: nil)
+                    c.resume(returning: (nil, "error " + e.domain + "/" + String(e.code) + " " + m))
                 }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
-                if !done { done = true; task?.cancel(); c.resume(returning: nil) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 12) {
+                if !done { done = true; task?.cancel(); c.resume(returning: (nil, "timeout " + m)) }
             }
         }
+    }
+
+    // 16 kHz mono PCM WAV with 0.5 s of silence before and 0.3 s after, so short clips are not clipped.
+    static func makeWav(_ src: URL) -> URL? {
+        guard let f = try? AVAudioFile(forReading: src), f.length > 0 else { return nil }
+        let fmt = f.processingFormat
+        let sr = fmt.sampleRate
+        guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(f.length)) else { return nil }
+        do { try f.read(into: buf) } catch { return nil }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("wav-" + UUID().uuidString + ".wav")
+        let settings: [String: Any] = [
+            AVFormatIDKey: Int(kAudioFormatLinearPCM),
+            AVSampleRateKey: sr,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false
+        ]
+        guard let out = try? AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false) else { return nil }
+        func silence(_ secs: Double) -> AVAudioPCMBuffer? {
+            let n = AVAudioFrameCount(sr * secs)
+            guard let b = AVAudioPCMBuffer(pcmFormat: out.processingFormat, frameCapacity: n), let d = b.floatChannelData else { return nil }
+            b.frameLength = n
+            for ch in 0..<Int(out.processingFormat.channelCount) { memset(d[ch], 0, Int(n) * MemoryLayout<Float>.size) }
+            return b
+        }
+        do {
+            if let s1 = silence(0.5) { try out.write(from: s1) }
+            try out.write(from: buf)
+            if let s2 = silence(0.3) { try out.write(from: s2) }
+        } catch { try? FileManager.default.removeItem(at: url); return nil }
+        return url
     }
 
     func cancelTurn() {
