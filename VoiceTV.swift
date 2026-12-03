@@ -494,15 +494,8 @@ final class Core: ObservableObject {
         ensureKeepAlive()
     }
 
-    private func say(_ text: String) async {
-        let u = AVSpeechUtterance(string: text)
-        u.voice = AVSpeechSynthesisVoice(language: "he-IL")
-        u.rate = 0.5
-        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-            doneDelegate.cont = c
-            synth.speak(u)
-        }
-    }
+    // The system (Siri-like) voice is never used. Only the reply audio file is played.
+    private func say(_ text: String) async { _ = text }
 
     private func postLog(_ m: String) async {
         guard logCount < 30, !slack.channelId.isEmpty else { return }
@@ -770,17 +763,12 @@ final class Core: ObservableObject {
                             try? FileManager.default.removeItem(at: local)
                         } catch {
                             status = "שגיאת הורדה: " + error.localizedDescription
-                            await say("לא הצלחתי להשמיע את התשובה")
                         }
+                        return
                     } else {
-                        var text = r.text
-                        if let range = text.range(of: ":"), text.hasPrefix("REPLY") {
-                            text = String(text[range.upperBound...])
-                        }
-                        status = "משמיע תשובה"
-                        await say(text)
+                        // Text-only post: caption only, never spoken with the system voice. Keep waiting for the audio.
+                        status = "מחכה לתשובה"
                     }
-                    return
                 }
             } catch {
                 // keep polling
