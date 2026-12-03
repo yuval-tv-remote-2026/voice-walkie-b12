@@ -20,6 +20,7 @@ struct VoiceTVApp: App {
 // MARK: - Slack web session client
 
 final class Slack {
+    var lastHeard: String = ""
     var token: String {
         get { UserDefaults.standard.string(forKey: "slack_tok") ?? "" }
         set { UserDefaults.standard.set(newValue, forKey: "slack_tok") }
@@ -159,6 +160,10 @@ final class Slack {
             }
             guard let ts = m["ts"] as? String, !seen.contains(ts) else { continue }
             let text = (m["text"] as? String) ?? ""
+            if text.hasPrefix("HEARD:") {
+                lastHeard = String(text.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+                continue
+            }
             var fileURL: String? = nil
             var ext = "m4a"
             if let files = m["files"] as? [[String: Any]], let f = files.first {
@@ -390,6 +395,8 @@ final class Listener: @unchecked Sendable {
 @MainActor
 final class Core: ObservableObject {
     @Published var status: String = "מוכן"
+    @Published var heardText: String = ""
+    @Published var replyText: String = ""
     @Published var needLogin: Bool = false
     @Published var running: Bool = false
     @Published var showLogin: Bool = false
@@ -568,6 +575,7 @@ final class Core: ObservableObject {
                 status = "שולח"
                 let turn = String(Int(Date().timeIntervalSince1970), radix: 36)
                 let since = Date().timeIntervalSince1970 - 2
+                heardText = ""; replyText = ""; slack.lastHeard = ""
                 let fileId = try await slack.upload(clip, turn: turn)
                 try? FileManager.default.removeItem(at: clip)
                 status = "מחכה לתשובה"
@@ -638,8 +646,13 @@ final class Core: ObservableObject {
         let start = Date()
         while running && !Task.isCancelled && Date().timeIntervalSince(start) < 75 {
             do {
-                if let r = try await slack.findReply(since: since, ignoring: seenReplies) {
+                let found = try await slack.findReply(since: since, ignoring: seenReplies)
+                if !slack.lastHeard.isEmpty { heardText = slack.lastHeard }
+                if let r = found {
                     seenReplies.insert(r.ts)
+                    var shown = r.text
+                    if shown.hasPrefix("REPLY"), let rg = shown.range(of: ":") { shown = String(shown[rg.upperBound...]) }
+                    replyText = shown.trimmingCharacters(in: .whitespacesAndNewlines)
                     if let f = r.fileURL {
                         status = "משמיע תשובה"
                         do {
@@ -735,6 +748,18 @@ struct ContentView: View {
                 .font(.system(size: 34, weight: .bold))
                 .multilineTextAlignment(.center)
                 .padding()
+            ScrollView {
+                VStack(alignment: .trailing, spacing: 10) {
+                    if !core.heardText.isEmpty {
+                        Text("שמעתי: " + core.heardText).font(.title3).multilineTextAlignment(.trailing)
+                    }
+                    if !core.replyText.isEmpty {
+                        Text("תשובה: " + core.replyText).font(.title3).foregroundColor(.blue).multilineTextAlignment(.trailing)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .frame(maxHeight: 260)
             if core.needLogin {
                 Button("התחברות לסלאק") { core.showLogin = true }
                     .font(.title2)
