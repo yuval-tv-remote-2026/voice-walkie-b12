@@ -469,6 +469,7 @@ final class Core: ObservableObject {
         keepAlive?.stop()
         keepAlive = nil
         synth.stopSpeaking(at: .immediate)
+        canCancel = false
         status = "נעצר"
     }
 
@@ -605,9 +606,11 @@ final class Core: ObservableObject {
                 stage = "cleanup"
                 _ = try? await slack.call("files.delete", ["file": fileId])
                 failures = 0
+                if !running { return }
                 setupSession()
                 status = "מקשיב"
             } catch {
+                if !running || Task.isCancelled || error is CancellationError || (error as NSError).code == NSURLErrorCancelled { return }
                 failures += 1
                 let ns = error as NSError
                 status = "שגיאה: " + error.localizedDescription
