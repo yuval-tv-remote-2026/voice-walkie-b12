@@ -742,41 +742,87 @@ struct SlackLoginView: UIViewRepresentable {
 struct ContentView: View {
     @ObservedObject var core: Core
 
+    private var stateColor: Color {
+        if core.needLogin { return .orange }
+        if !core.running { return .gray }
+        if core.status.hasPrefix("משמיע") { return .blue }
+        if core.status.hasPrefix("שגיאה") || core.status.hasPrefix("שגיאת") { return .red }
+        return .green
+    }
+
     var body: some View {
-        VStack(spacing: 24) {
-            Text(core.status)
-                .font(.system(size: 34, weight: .bold))
-                .multilineTextAlignment(.center)
-                .padding()
-            ScrollView {
-                VStack(alignment: .trailing, spacing: 10) {
-                    if !core.heardText.isEmpty {
-                        Text("שמעתי: " + core.heardText).font(.title3).multilineTextAlignment(.trailing)
+        ZStack {
+            LinearGradient(colors: [Color(red: 0.06, green: 0.09, blue: 0.18), Color(red: 0.02, green: 0.03, blue: 0.07)], startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+            VStack(spacing: 18) {
+                Spacer().frame(height: 8)
+                ZStack {
+                    Circle().fill(stateColor.opacity(0.18)).frame(width: 150, height: 150)
+                    Circle().fill(stateColor.opacity(0.35)).frame(width: 118, height: 118)
+                    Image(systemName: core.status.hasPrefix("משמיע") ? "speaker.wave.2.fill" : "mic.fill")
+                        .font(.system(size: 46))
+                        .foregroundColor(.white)
+                }
+                Text("Voice")
+                    .font(.system(size: 30, weight: .semibold))
+                    .foregroundColor(.white)
+                Text(core.status)
+                    .font(.system(size: 24, weight: .medium))
+                    .foregroundColor(stateColor)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                    .padding(.horizontal)
+                ScrollView {
+                    VStack(spacing: 12) {
+                        if !core.heardText.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("שמעתי").font(.caption).foregroundColor(.white.opacity(0.6))
+                                Text(core.heardText).font(.title3).foregroundColor(.white).multilineTextAlignment(.leading)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
+                            .background(Color.white.opacity(0.12))
+                            .cornerRadius(18)
+                        }
+                        if !core.replyText.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("תשובה").font(.caption).foregroundColor(.white.opacity(0.8))
+                                Text(core.replyText).font(.title3).foregroundColor(.white).multilineTextAlignment(.leading)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
+                            .background(Color.blue.opacity(0.55))
+                            .cornerRadius(18)
+                        }
                     }
-                    if !core.replyText.isEmpty {
-                        Text("תשובה: " + core.replyText).font(.title3).foregroundColor(.blue).multilineTextAlignment(.trailing)
+                    .padding(.horizontal)
+                }
+                Spacer(minLength: 0)
+                if core.needLogin {
+                    Button(action: { core.showLogin = true }) {
+                        Text("התחברות לסלאק").font(.title2).bold().foregroundColor(.white)
+                            .frame(maxWidth: .infinity).padding(.vertical, 16)
+                            .background(Color.orange).cornerRadius(30)
+                    }.padding(.horizontal, 30)
+                } else if core.running {
+                    Button(action: { core.stop() }) {
+                        Image(systemName: "phone.down.fill").font(.system(size: 30)).foregroundColor(.white)
+                            .frame(width: 76, height: 76).background(Color.red).clipShape(Circle())
+                    }
+                } else {
+                    Button(action: { core.start() }) {
+                        Image(systemName: "phone.fill").font(.system(size: 30)).foregroundColor(.white)
+                            .frame(width: 76, height: 76).background(Color.green).clipShape(Circle())
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .trailing)
+                Button("התחברות מחדש") { core.showLogin = true }
+                    .font(.footnote)
+                    .foregroundColor(.white.opacity(0.5))
+                    .padding(.bottom, 6)
             }
-            .frame(maxHeight: 260)
-            if core.needLogin {
-                Button("התחברות לסלאק") { core.showLogin = true }
-                    .font(.title2)
-                    .buttonStyle(.borderedProminent)
-            } else if core.running {
-                Button("עצור") { core.stop() }
-                    .font(.title2)
-                    .buttonStyle(.bordered)
-            } else {
-                Button("התחל") { core.start() }
-                    .font(.title2)
-                    .buttonStyle(.borderedProminent)
-            }
-            Button("התחברות מחדש") { core.showLogin = true }
-                .font(.footnote)
+            .padding()
         }
-        .padding()
+        .environment(\.layoutDirection, .rightToLeft)
         .sheet(isPresented: $core.showLogin) {
             SlackLoginView { tok, d, dom in core.credentialsFound(token: tok, d: d, domain: dom) }
         }
