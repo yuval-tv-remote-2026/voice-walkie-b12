@@ -589,6 +589,10 @@ final class Core: ObservableObject {
                         Task { @MainActor in
                             let txt = await self.transcribe(copy)
                             try? FileManager.default.removeItem(at: copy)
+                            if self.currentTurn == turn, !self.cancelled, let t = txt, !t.isEmpty {
+                                let sl = self.slack
+                                _ = try? await sl.call("chat.postMessage", ["channel": sl.channelId, "text": "APPLE: " + turn + " " + t])
+                            }
                             if self.currentTurn == turn, !self.cancelled, let t = txt, !t.isEmpty, self.heardText.isEmpty {
                                 self.heardText = t
                             }
