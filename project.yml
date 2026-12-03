@@ -17,6 +17,7 @@ targets:
         UIBackgroundModes:
           - audio
         NSMicrophoneUsageDescription: Voice conversation
+        NSSpeechRecognitionUsageDescription: Show what was heard
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
