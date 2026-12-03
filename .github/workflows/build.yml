@@ -12,6 +12,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install XcodeGen
         run: brew install xcodegen
+      - name: Make icon
+        run: python3 make_icon.py
       - name: Generate project
         run: xcodegen generate
       - name: Build
