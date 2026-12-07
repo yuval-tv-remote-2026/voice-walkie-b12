@@ -481,16 +481,19 @@ final class Core: ObservableObject {
     // Silent looping audio keeps the audio session active so iOS does not suspend the app in the background.
     private func ensureKeepAlive() {
         if let k = keepAlive, k.isPlaying { return }
-        let n = 8000 * 2
+        let n = 44100 * 2 * 2
         var d = Data()
         func u32(_ v: UInt32) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 4)) }
         func u16(_ v: UInt16) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 2)) }
         d.append("RIFF".data(using: .ascii)!); u32(UInt32(36 + n)); d.append("WAVEfmt ".data(using: .ascii)!)
-        u32(16); u16(1); u16(1); u32(8000); u32(16000); u16(2); u16(16)
-        d.append("data".data(using: .ascii)!); u32(UInt32(n)); d.append(Data(count: n))
+        u32(16); u16(1); u16(1); u32(44100); u32(88200); u16(2); u16(16)
+        d.append("data".data(using: .ascii)!); u32(UInt32(n))
+        var pcm = Data(capacity: n)
+        for i in 0..<(n / 2) { var v = Int16(i % 2 == 0 ? 2 : -2).littleEndian; pcm.append(Data(bytes: &v, count: 2)) }
+        d.append(pcm)
         if let p = try? AVAudioPlayer(data: d, fileTypeHint: "wav") {
             p.numberOfLoops = -1
-            p.volume = 0.01
+            p.volume = 1.0
             p.prepareToPlay()
             p.play()
             keepAlive = p
@@ -523,7 +526,8 @@ final class Core: ObservableObject {
     }
 
     // Steering wheel (CarPlay) prev/next = push-to-talk. Debounced: some cars send two events per press.
-    func wheelPressed() {
+    func wheelPressed(_ src: String = "ui") {
+        Task { await self.postLog("remote cmd " + src + " running=\(self.running) accepting=\(self.acceptingButton)") }
         guard running, acceptingButton else { return }
         let now = Date()
         if now.timeIntervalSince(lastWheel) < 1.0 { return }
@@ -547,28 +551,38 @@ final class Core: ObservableObject {
         let cc = MPRemoteCommandCenter.shared()
         cc.nextTrackCommand.isEnabled = true
         cc.nextTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.wheelPressed() }
+            Task { @MainActor in self?.wheelPressed("next") }
             return .success
         }
         cc.previousTrackCommand.isEnabled = true
         cc.previousTrackCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.wheelPressed() }
+            Task { @MainActor in self?.wheelPressed("prev") }
             return .success
         }
         cc.togglePlayPauseCommand.isEnabled = true
         cc.togglePlayPauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.wheelPressed() }
+            Task { @MainActor in self?.wheelPressed("toggle") }
             return .success
         }
         // Long press on prev/next arrives on many head units as seek begin/end events; debounce collapses bursts, so hold-to-talk emerges naturally.
+        cc.playCommand.isEnabled = true
+        cc.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.wheelPressed("play") }
+            return .success
+        }
+        cc.pauseCommand.isEnabled = true
+        cc.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.wheelPressed("pause") }
+            return .success
+        }
         cc.seekForwardCommand.isEnabled = true
         cc.seekForwardCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.wheelPressed() }
+            Task { @MainActor in self?.wheelPressed("seekF") }
             return .success
         }
         cc.seekBackwardCommand.isEnabled = true
         cc.seekBackwardCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.wheelPressed() }
+            Task { @MainActor in self?.wheelPressed("seekB") }
             return .success
         }
     }
@@ -629,20 +643,22 @@ final class Core: ObservableObject {
 
     private func setupSession() {
         let s = AVAudioSession.sharedInstance()
-        var opts: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
-        if !focusAudio { opts.insert(.mixWithOthers) }
+        // DIAGNOSTIC (wheel test): idle is NON-mixing (claims Now Playing so the car sends next/prev here) and has no HFP.
+        var opts: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP, .defaultToSpeaker]
+        if focusAudio { opts.insert(.allowBluetooth) }
         if s.category != .playAndRecord || s.categoryOptions != opts {
             try? s.setCategory(.playAndRecord, mode: .default, options: opts)
         }
         try? s.setActive(true)
         ensureKeepAlive()
-        if MPNowPlayingInfoCenter.default().nowPlayingInfo == nil {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = [
-                MPMediaItemPropertyTitle: "Voice",
-                MPMediaItemPropertyArtist: "Voice",
-                MPNowPlayingInfoPropertyPlaybackRate: 1.0
-            ]
-        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+            MPMediaItemPropertyTitle: "Voice",
+            MPMediaItemPropertyArtist: "Voice",
+            MPMediaItemPropertyPlaybackDuration: 3600.0,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: 0.0,
+            MPNowPlayingInfoPropertyPlaybackRate: 1.0
+        ]
+        MPNowPlayingInfoCenter.default().playbackState = .playing
     }
 
     // The system (Siri-like) voice is never used. Only the reply audio file is played.
