@@ -265,6 +265,8 @@ final class Listener: @unchecked Sendable {
     private var speechT = 0.0
     private var done: URL?
     private var forceEnd = false
+    private var manual = false
+    private var heard = false
 
     init() {
         NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
@@ -277,6 +279,18 @@ final class Listener: @unchecked Sendable {
     var wanted = false
 
     func start() throws {
+        var last: Error?
+        for _ in 0..<3 {
+            do { try startOnce(); return } catch {
+                last = error
+                try? AVAudioSession.sharedInstance().setActive(true)
+                Thread.sleep(forTimeInterval: 0.4)
+            }
+        }
+        throw last ?? NSError(domain: "mic", code: 3)
+    }
+
+    private func startOnce() throws {
         wanted = true
         let input = engine.inputNode
         if tapInstalled { input.removeTap(onBus: 0); tapInstalled = false }
@@ -346,6 +360,7 @@ final class Listener: @unchecked Sendable {
         outFile = f; outURL = url; converter = c
         speaking = true
         speechT = 0; aboveT = 0; silentT = 0
+        manual = true; heard = false
         for p in preroll { write(p) }
         preroll.removeAll()
     }
@@ -404,6 +419,7 @@ final class Listener: @unchecked Sendable {
         if db > threshold {
             aboveT += dt
             silentT = 0
+            if speaking && manual && aboveT >= 0.15 { heard = true }
             if aboveT >= 0.3 && !speaking {
                 let url = FileManager.default.temporaryDirectory.appendingPathComponent("turn-" + UUID().uuidString + ".m4a")
                 let settings: [String: Any] = [
@@ -428,9 +444,10 @@ final class Listener: @unchecked Sendable {
         if speaking {
             speechT += dt
             write(buf)
-            if silentT >= 1.4 || speechT > 60 || forceEnd {
+            let noSpeech = manual && !heard
+            if (silentT >= 1.4 && !noSpeech) || speechT > 60 || forceEnd || (noSpeech && speechT >= 8) {
                 let url = outURL
-                let long = speechT >= 0.8
+                let long = speechT >= 0.8 && !noSpeech
                 outFile = nil
                 converter = nil
                 speaking = false
@@ -442,7 +459,7 @@ final class Listener: @unchecked Sendable {
                     if let u = url { try? FileManager.default.removeItem(at: u) }
                     outURL = nil
                 }
-                aboveT = 0; silentT = 0; speechT = 0; forceEnd = false
+                aboveT = 0; silentT = 0; speechT = 0; forceEnd = false; manual = false; heard = false
             }
         } else {
             if let c = copy(buf) { preroll.append(c) }
@@ -474,6 +491,23 @@ final class Core: ObservableObject {
     private var keepAlive: AVAudioPlayer?
     private var chimePlayer: AVAudioPlayer?
     @Published var talkOn = false
+    @Published var voiceMode: Bool = (UserDefaults.standard.object(forKey: "voice_mode") as? Bool) ?? true {
+        didSet {
+            UserDefaults.standard.set(voiceMode, forKey: "voice_mode")
+            applyMode()
+        }
+    }
+    private func applyMode() {
+        guard running else { return }
+        let s = AVAudioSession.sharedInstance()
+        try? s.setActive(false, options: .notifyOthersOnDeactivation)
+        if !voiceMode {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            MPNowPlayingInfoCenter.default().playbackState = .stopped
+        }
+        setupSession()
+        Task { await self.postLog("mode voiceMode=\(self.voiceMode)") }
+    }
     private var acceptingButton = false
     private var lastWheel = Date.distantPast
     private var remoteSetup = false
@@ -528,6 +562,7 @@ final class Core: ObservableObject {
     // Steering wheel (CarPlay) prev/next = push-to-talk. Debounced: some cars send two events per press.
     func wheelPressed(_ src: String = "ui") {
         Task { await self.postLog("remote cmd " + src + " running=\(self.running) accepting=\(self.acceptingButton)") }
+        if running && !acceptingButton && canCancel { cancelTurn(); return }
         guard running, acceptingButton else { return }
         let now = Date()
         if now.timeIntervalSince(lastWheel) < 1.0 { return }
@@ -628,6 +663,7 @@ final class Core: ObservableObject {
     private func enterFocus() {
         if focusAudio { return }
         focusAudio = true
+        if voiceMode { return }
         let s = AVAudioSession.sharedInstance()
         try? s.setActive(false)
         setupSession()
@@ -636,6 +672,7 @@ final class Core: ObservableObject {
     private func exitFocus() {
         if !focusAudio { return }
         focusAudio = false
+        if voiceMode { return }
         let s = AVAudioSession.sharedInstance()
         try? s.setActive(false, options: .notifyOthersOnDeactivation)
         setupSession()
@@ -643,22 +680,34 @@ final class Core: ObservableObject {
 
     private func setupSession() {
         let s = AVAudioSession.sharedInstance()
-        // DIAGNOSTIC (wheel test): idle is NON-mixing (claims Now Playing so the car sends next/prev here) and has no HFP.
+        // Voice mode: non-mixing the whole time (owns Now Playing so the car wheel reaches the app), no HFP, no session churn.
+        // Otherwise: the old behaviour (mix with others while idle, so Spotify keeps the wheel).
         var opts: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP, .defaultToSpeaker]
-        if focusAudio { opts.insert(.allowBluetooth) }
+        if !voiceMode {
+            opts.insert(.allowBluetooth)
+            if !focusAudio { opts.insert(.mixWithOthers) }
+        }
         if s.category != .playAndRecord || s.categoryOptions != opts {
             try? s.setCategory(.playAndRecord, mode: .default, options: opts)
         }
         try? s.setActive(true)
         ensureKeepAlive()
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
-            MPMediaItemPropertyTitle: "Voice",
-            MPMediaItemPropertyArtist: "Voice",
-            MPMediaItemPropertyPlaybackDuration: 3600.0,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: 0.0,
-            MPNowPlayingInfoPropertyPlaybackRate: 1.0
-        ]
-        MPNowPlayingInfoCenter.default().playbackState = .playing
+        if voiceMode {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+                MPMediaItemPropertyTitle: "Voice",
+                MPMediaItemPropertyArtist: "Voice",
+                MPMediaItemPropertyPlaybackDuration: 3600.0,
+                MPNowPlayingInfoPropertyElapsedPlaybackTime: 0.0,
+                MPNowPlayingInfoPropertyPlaybackRate: 1.0
+            ]
+            MPNowPlayingInfoCenter.default().playbackState = .playing
+        } else if MPNowPlayingInfoCenter.default().nowPlayingInfo == nil {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+                MPMediaItemPropertyTitle: "Voice",
+                MPMediaItemPropertyArtist: "Voice",
+                MPNowPlayingInfoPropertyPlaybackRate: 1.0
+            ]
+        }
     }
 
     // The system (Siri-like) voice is never used. Only the reply audio file is played.
@@ -834,6 +883,7 @@ final class Core: ObservableObject {
         while running && !Task.isCancelled {
             try await Task.sleep(nanoseconds: 150_000_000)
             if let u = listener.takeSegment() { acceptingButton = false; talkOn = false; exitFocus(); return u }
+            if talkOn && !listener.capturing() { talkOn = false; status = "מוכן"; exitFocus() }
             if !listener.engine.isRunning {
                 setupSession()
                 try listener.start()
@@ -1121,6 +1171,9 @@ struct ContentView: View {
                     .padding(.horizontal)
                 }
                 Spacer(minLength: 0)
+                Toggle("מצב הגה (עוצר מוזיקה)", isOn: $core.voiceMode)
+                    .foregroundColor(.white.opacity(0.85))
+                    .padding(.horizontal, 40)
                 if core.needLogin {
                     Button(action: { core.showLogin = true }) {
                         Text("התחברות לסלאק").font(.title2).bold().foregroundColor(.white)
