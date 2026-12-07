@@ -287,7 +287,7 @@ final class DoneDelegate: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDe
 // MARK: - Continuous microphone listener
 
 final class Listener: @unchecked Sendable {
-    let engine = AVAudioEngine()
+    var engine = AVAudioEngine()
     private let lock = NSLock()
     private var tapInstalled = false
     private var enabled = false
@@ -312,7 +312,7 @@ final class Listener: @unchecked Sendable {
     private var dtWin: [Double] = []
 
     init() {
-        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] _ in
             guard let self = self, self.wanted else { return }
             if !Listener.callActive { try? AVAudioSession.sharedInstance().setActive(true) }
             try? self.start()
@@ -337,10 +337,16 @@ final class Listener: @unchecked Sendable {
 
     private func startOnce() throws {
         wanted = true
-        let input = engine.inputNode
+        var input = engine.inputNode
         if tapInstalled { input.removeTap(onBus: 0); tapInstalled = false }
         if engine.isRunning { engine.stop() }
-        let f = input.outputFormat(forBus: 0)
+        var f = input.outputFormat(forBus: 0)
+        if !(f.sampleRate > 0 && f.channelCount > 0) {
+            // Engine made before the audio session was live keeps a dead input: build a fresh one.
+            engine = AVAudioEngine()
+            input = engine.inputNode
+            f = input.outputFormat(forBus: 0)
+        }
         guard f.sampleRate > 0, f.channelCount > 0 else {
             throw NSError(domain: "mic", code: 1, userInfo: [NSLocalizedDescriptionKey: "המיקרופון לא זמין"])
         }
