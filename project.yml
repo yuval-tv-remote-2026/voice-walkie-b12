@@ -16,6 +16,7 @@ targets:
         CFBundleDisplayName: Voice
         UIBackgroundModes:
           - audio
+          - voip
         NSMicrophoneUsageDescription: Voice conversation
         NSSpeechRecognitionUsageDescription: Show what was heard
         UILaunchScreen: {}
