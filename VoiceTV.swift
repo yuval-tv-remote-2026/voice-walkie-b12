@@ -291,11 +291,14 @@ final class Listener: @unchecked Sendable {
     private var manual = false
     private var heard = false
     var noSpeechLimit = 8.0
+    static var callActive = false
+    private var dbWin: [Float] = []
+    private var dtWin: [Double] = []
 
     init() {
         NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
             guard let self = self, self.wanted else { return }
-            try? AVAudioSession.sharedInstance().setActive(true)
+            if !Listener.callActive { try? AVAudioSession.sharedInstance().setActive(true) }
             try? self.start()
         }
     }
@@ -304,11 +307,13 @@ final class Listener: @unchecked Sendable {
 
     func start() throws {
         var last: Error?
-        for _ in 0..<3 {
+        // Inside a call CallKit owns the session: never activate it ourselves, just wait and retry.
+        let tries = Listener.callActive ? 8 : 3
+        for _ in 0..<tries {
             do { try startOnce(); return } catch {
                 last = error
-                try? AVAudioSession.sharedInstance().setActive(true)
-                Thread.sleep(forTimeInterval: 0.4)
+                if !Listener.callActive { try? AVAudioSession.sharedInstance().setActive(true) }
+                Thread.sleep(forTimeInterval: Listener.callActive ? 0.5 : 0.4)
             }
         }
         throw last ?? NSError(domain: "mic", code: 3)
@@ -440,7 +445,12 @@ final class Listener: @unchecked Sendable {
         let rms = (sum / Float(n)).squareRoot()
         let db = 20 * log10(max(rms, 1e-7))
         let dt = Double(n) / buf.format.sampleRate
-        let threshold = max(floorDb + 12, -42)
+        // Rolling 1.5 s minimum = ambient noise estimate (adapts to car noise and HFP hiss).
+        dbWin.append(db); dtWin.append(dt)
+        var tot = dtWin.reduce(0, +)
+        while tot > 1.5 && dbWin.count > 1 { tot -= dtWin.removeFirst(); dbWin.removeFirst() }
+        let noise = dbWin.min() ?? floorDb
+        let threshold: Float = speaking ? max(noise + 9, -50) : max(floorDb + 12, -42)
         if db > threshold {
             aboveT += dt
             silentT = 0
@@ -470,7 +480,7 @@ final class Listener: @unchecked Sendable {
             speechT += dt
             write(buf)
             let noSpeech = manual && !heard
-            if (silentT >= 1.4 && !noSpeech) || speechT > 60 || forceEnd || (noSpeech && speechT >= noSpeechLimit) {
+            if (silentT >= 1.3 && !noSpeech) || speechT > 60 || forceEnd || (noSpeech && speechT >= noSpeechLimit) {
                 let url = outURL
                 let long = speechT >= 0.8 && (heard || forceEnd || !manual)
                 outFile = nil
@@ -568,7 +578,7 @@ final class Core: ObservableObject {
 
     // MARK: CallKit. The on-screen button rings an incoming "call"; the car's answer button starts a turn,
     // hang-up ends it. While the call is active iOS pauses Spotify and resumes it when the call ends.
-    private var inCall = false
+    private var inCall = false { didSet { Listener.callActive = inCall } }
     private var callUUID: UUID?
     private var callAnswered = false
     private var autoListen = false
