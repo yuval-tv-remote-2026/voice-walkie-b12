@@ -3,6 +3,7 @@ import AVFoundation
 import WebKit
 import Speech
 import AppIntents
+import MediaPlayer
 
 // No workspace identifiers live in the source. After the in-app login the
 // workspace domain, own user id and target channel are discovered and stored
@@ -263,6 +264,7 @@ final class Listener: @unchecked Sendable {
     private var silentT = 0.0
     private var speechT = 0.0
     private var done: URL?
+    private var forceEnd = false
 
     init() {
         NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
@@ -323,6 +325,34 @@ final class Listener: @unchecked Sendable {
         done = nil
         return d
     }
+
+    func capturing() -> Bool { lock.lock(); defer { lock.unlock() }; return speaking }
+
+    // Push-to-talk (steering wheel): begin a segment immediately; normal silence rules end it.
+    func forceStart() {
+        lock.lock(); defer { lock.unlock() }
+        if !enabled { resetLocked(deleteFile: true); enabled = true; enabledSince = Date().addingTimeInterval(-1); peakDb = -140 }
+        if speaking { return }
+        let sr = tapFormat?.sampleRate ?? 48000
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("turn-" + UUID().uuidString + ".wav")
+        let settings: [String: Any] = [
+            AVFormatIDKey: Int(kAudioFormatLinearPCM),
+            AVSampleRateKey: sr,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false
+        ]
+        guard let f = try? AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false) else { return }
+        outFile = f; outURL = url
+        speaking = true
+        speechT = 0; aboveT = 0; silentT = 0; segPeak = -140
+        for p in preroll { write(p) }
+        preroll.removeAll()
+    }
+
+    // Second press: end the segment now.
+    func forceStop() { lock.lock(); if speaking { forceEnd = true }; lock.unlock() }
 
     private func resetLocked(deleteFile: Bool) {
         outFile = nil
@@ -399,7 +429,7 @@ final class Listener: @unchecked Sendable {
         if speaking {
             speechT += dt
             write(buf)
-            if silentT >= 1.4 || speechT > 60 {
+            if silentT >= 1.4 || speechT > 60 || forceEnd {
                 let url = outURL
                 let long = speechT >= 0.8
                 outFile = nil
@@ -413,7 +443,7 @@ final class Listener: @unchecked Sendable {
                     if let u = url { try? FileManager.default.removeItem(at: u) }
                     outURL = nil
                 }
-                aboveT = 0; silentT = 0; speechT = 0
+                aboveT = 0; silentT = 0; speechT = 0; forceEnd = false
             }
         } else {
             if let c = copy(buf) { preroll.append(c) }
@@ -444,6 +474,9 @@ final class Core: ObservableObject {
     private let listener = Listener()
     private var keepAlive: AVAudioPlayer?
     private var chimePlayer: AVAudioPlayer?
+    private var acceptingButton = false
+    private var lastWheel = Date.distantPast
+    private var remoteSetup = false
 
     // Silent looping audio keeps the audio session active so iOS does not suspend the app in the background.
     private func ensureKeepAlive() {
@@ -489,9 +522,62 @@ final class Core: ObservableObject {
         }
     }
 
+    // Steering wheel (CarPlay) prev/next = push-to-talk. Debounced: some cars send two events per press.
+    func wheelPressed() {
+        guard running, acceptingButton else { return }
+        let now = Date()
+        if now.timeIntervalSince(lastWheel) < 1.0 { return }
+        lastWheel = now
+        if listener.capturing() {
+            listener.forceStop()
+            status = "מעבד"
+        } else {
+            listener.forceStart()
+            status = "מקליט, דבר"
+        }
+    }
+
+    private func setupRemoteCommands() {
+        if remoteSetup { return }
+        remoteSetup = true
+        UIApplication.shared.beginReceivingRemoteControlEvents()
+        let cc = MPRemoteCommandCenter.shared()
+        cc.nextTrackCommand.enabled = true
+        cc.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.wheelPressed() }
+            return .success
+        }
+        cc.previousTrackCommand.enabled = true
+        cc.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.wheelPressed() }
+            return .success
+        }
+        cc.togglePlayPauseCommand.enabled = true
+        cc.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.wheelPressed() }
+            return .success
+        }
+        // Long press on prev/next arrives on many head units as seek begin/end; the begin starts listening.
+        cc.seekForwardCommand.enabled = true
+        cc.seekForwardCommand.addTarget { [weak self] ev in
+            if let s = ev as? MPSeekCommandEvent, s.type == .beginSeekForward {
+                Task { @MainActor in self?.wheelPressed() }
+            }
+            return .success
+        }
+        cc.seekBackwardCommand.enabled = true
+        cc.seekBackwardCommand.addTarget { [weak self] ev in
+            if let s = ev as? MPSeekCommandEvent, s.type == .beginSeekBackward {
+                Task { @MainActor in self?.wheelPressed() }
+            }
+            return .success
+        }
+    }
+
     func start() {
         if running { return }
         running = true
+        setupRemoteCommands()
         loopTask = Task { await self.mainLoop() }
     }
 
@@ -504,6 +590,7 @@ final class Core: ObservableObject {
         keepAlive?.stop()
         keepAlive = nil
         synth.stopSpeaking(at: .immediate)
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         canCancel = false
         status = "נעצר"
     }
@@ -527,6 +614,13 @@ final class Core: ObservableObject {
         }
         try? s.setActive(true)
         ensureKeepAlive()
+        if MPNowPlayingInfoCenter.default().nowPlayingInfo == nil {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+                MPMediaItemPropertyTitle: "Voice",
+                MPMediaItemPropertyArtist: "Voice",
+                MPNowPlayingInfoPropertyPlaybackRate: 1.0
+            ]
+        }
     }
 
     // The system (Siri-like) voice is never used. Only the reply audio file is played.
@@ -695,15 +789,17 @@ final class Core: ObservableObject {
         }
         listener.enable()
         status = "מקשיב"
+        acceptingButton = true
         while running && !Task.isCancelled {
             try await Task.sleep(nanoseconds: 150_000_000)
-            if let u = listener.takeSegment() { return u }
+            if let u = listener.takeSegment() { acceptingButton = false; return u }
             if !listener.engine.isRunning {
                 setupSession()
                 try listener.start()
                 listener.enable()
             }
         }
+        acceptingButton = false
         listener.disable()
         return nil
     }
