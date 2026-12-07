@@ -473,6 +473,7 @@ final class Core: ObservableObject {
     private let listener = Listener()
     private var keepAlive: AVAudioPlayer?
     private var chimePlayer: AVAudioPlayer?
+    @Published var talkOn = false
     private var acceptingButton = false
     private var lastWheel = Date.distantPast
     private var remoteSetup = false
@@ -529,10 +530,12 @@ final class Core: ObservableObject {
         lastWheel = now
         if listener.capturing() {
             listener.forceStop()
+            talkOn = false
             status = "מעבד"
         } else {
             enterFocus()
             listener.forceStart()
+            talkOn = true
             status = "מקליט, דבר"
         }
     }
@@ -813,7 +816,7 @@ final class Core: ObservableObject {
         acceptingButton = true
         while running && !Task.isCancelled {
             try await Task.sleep(nanoseconds: 150_000_000)
-            if let u = listener.takeSegment() { acceptingButton = false; exitFocus(); return u }
+            if let u = listener.takeSegment() { acceptingButton = false; talkOn = false; exitFocus(); return u }
             if !listener.engine.isRunning {
                 setupSession()
                 try listener.start()
@@ -1109,9 +1112,22 @@ struct ContentView: View {
                             .background(Color.orange).cornerRadius(30)
                     }.padding(.horizontal, 30)
                 } else if core.running {
-                    Button(action: { core.stop() }) {
-                        Image(systemName: "phone.down.fill").font(.system(size: 30)).foregroundColor(.white)
-                            .frame(width: 76, height: 76).background(Color.red).clipShape(Circle())
+                    HStack(spacing: 44) {
+                        VStack(spacing: 4) {
+                            Button(action: { core.wheelPressed() }) {
+                                Image(systemName: core.talkOn ? "stop.fill" : "mic.fill")
+                                    .font(.system(size: 34)).foregroundColor(.white)
+                                    .frame(width: 92, height: 92)
+                                    .background(core.talkOn ? Color.red : Color.blue)
+                                    .clipShape(Circle())
+                            }
+                            Text(core.talkOn ? "סיום" : "לחץ לדבר")
+                                .font(.footnote).foregroundColor(.white.opacity(0.7))
+                        }
+                        Button(action: { core.stop() }) {
+                            Image(systemName: "phone.down.fill").font(.system(size: 30)).foregroundColor(.white)
+                                .frame(width: 76, height: 76).background(Color.red.opacity(0.85)).clipShape(Circle())
+                        }
                     }
                 } else {
                     Button(action: { core.start() }) {
