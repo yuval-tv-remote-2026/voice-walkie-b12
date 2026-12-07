@@ -713,8 +713,8 @@ final class Core: ObservableObject {
             return
         }
         setupSession()
-        status = "מקשיב"
-        await say("מקשיב")
+        status = "מוכן"
+        await say("מוכן")
         var failures = 0
         var stage = "record"
         var lastLog = Date.distantPast
@@ -748,7 +748,7 @@ final class Core: ObservableObject {
                     playFail()
                     failures = 0
                     setupSession()
-                    status = "מקשיב"
+                    status = "מוכן"
                     continue
                 }
                 stage = "upload"
@@ -768,7 +768,7 @@ final class Core: ObservableObject {
                 failures = 0
                 if !running { return }
                 setupSession()
-                status = "מקשיב"
+                status = "מוכן"
             } catch {
                 if !running || Task.isCancelled || error is CancellationError || (error as NSError).code == NSURLErrorCancelled { return }
                 failures += 1
@@ -811,8 +811,9 @@ final class Core: ObservableObject {
                 try listener.start()
             }
         }
-        listener.enable()
-        status = "מקשיב"
+        // Push-to-talk only: no listener.enable() here. Segments begin ONLY via a button
+        // press (wheel or on-screen -> wheelPressed -> listener.forceStart); silence still ends them.
+        status = "מוכן"
         acceptingButton = true
         while running && !Task.isCancelled {
             try await Task.sleep(nanoseconds: 150_000_000)
@@ -820,7 +821,6 @@ final class Core: ObservableObject {
             if !listener.engine.isRunning {
                 setupSession()
                 try listener.start()
-                listener.enable()
             }
         }
         acceptingButton = false
