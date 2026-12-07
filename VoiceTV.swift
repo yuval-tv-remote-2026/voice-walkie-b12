@@ -4,6 +4,7 @@ import WebKit
 import Speech
 import AppIntents
 import MediaPlayer
+import CallKit
 
 // No workspace identifiers live in the source. After the in-app login the
 // workspace domain, own user id and target channel are discovered and stored
@@ -471,6 +472,26 @@ final class Listener: @unchecked Sendable {
 // MARK: - Core loop
 
 @MainActor
+final class CallDelegate: NSObject, CXProviderDelegate {
+    weak var core: Core?
+    init(core: Core) { self.core = core }
+    func providerDidReset(_ provider: CXProvider) {
+        Task { @MainActor in self.core?.callEnded() }
+    }
+    func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
+        core?.callAnswerAction()
+        action.fulfill()
+    }
+    func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
+        Task { @MainActor in self.core?.callEnded() }
+        action.fulfill()
+    }
+    func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
+        Task { @MainActor in self.core?.callAudioActivated() }
+    }
+    func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {}
+}
+
 final class Core: ObservableObject {
     @Published var status: String = "מוכן"
     @Published var canCancel: Bool = false
@@ -491,25 +512,7 @@ final class Core: ObservableObject {
     private var keepAlive: AVAudioPlayer?
     private var chimePlayer: AVAudioPlayer?
     @Published var talkOn = false
-    @Published var voiceMode: Bool = (UserDefaults.standard.object(forKey: "voice_mode") as? Bool) ?? true {
-        didSet {
-            UserDefaults.standard.set(voiceMode, forKey: "voice_mode")
-            applyMode()
-        }
-    }
-    private func applyMode() {
-        guard running else { return }
-        let s = AVAudioSession.sharedInstance()
-        interrupted = false
-        listener.shutdown()
-        try? s.setActive(false, options: .notifyOthersOnDeactivation)
-        if !voiceMode {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-            MPNowPlayingInfoCenter.default().playbackState = .stopped
-        }
-        setupSession()
-        Task { await self.postLog("mode voiceMode=\(self.voiceMode)") }
-    }
+    let voiceMode = false
     private var acceptingButton = false
     private var lastWheel = Date.distantPast
     private var remoteSetup = false
@@ -537,6 +540,99 @@ final class Core: ObservableObject {
         }
     }
     private var seenReplies = Set<String>()
+
+    // MARK: CallKit. The on-screen button rings an incoming "call"; the car's answer button starts a turn,
+    // hang-up ends it. While the call is active iOS pauses Spotify and resumes it when the call ends.
+    private var inCall = false
+    private var callUUID: UUID?
+    private var callAnswered = false
+    private let callController = CXCallController()
+    private lazy var provider: CXProvider = {
+        let c = CXProviderConfiguration()
+        c.supportsVideo = false
+        c.maximumCallGroups = 1
+        c.maximumCallsPerCallGroup = 1
+        c.supportedHandleTypes = [.generic]
+        let p = CXProvider(configuration: c)
+        p.setDelegate(callDelegate, queue: nil)
+        return p
+    }()
+    private lazy var callDelegate = CallDelegate(core: self)
+
+    func ringCall() {
+        guard callUUID == nil else { return }
+        let id = UUID()
+        callUUID = id
+        callAnswered = false
+        let u = CXCallUpdate()
+        u.remoteHandle = CXHandle(type: .generic, value: "Voice")
+        u.localizedCallerName = "Voice"
+        u.hasVideo = false
+        u.supportsHolding = false
+        u.supportsGrouping = false
+        u.supportsUngrouping = false
+        u.supportsDTMF = false
+        status = "מצלצל, ענה מההגה"
+        provider.reportNewIncomingCall(with: id, update: u) { [weak self] err in
+            guard let self = self else { return }
+            if let err = err {
+                self.callUUID = nil
+                self.status = "שגיאת שיחה: " + err.localizedDescription
+                Task { await self.postLog("reportNewIncomingCall failed: " + err.localizedDescription) }
+            } else {
+                Task { await self.postLog("call ringing") }
+            }
+        }
+    }
+
+    func answerFromUI() {
+        guard let id = callUUID, !callAnswered else { return }
+        callController.request(CXTransaction(action: CXAnswerCallAction(call: id)), completion: { _ in })
+    }
+
+    func endCall() {
+        guard let id = callUUID else { return }
+        callController.request(CXTransaction(action: CXEndCallAction(call: id)), completion: { [weak self] err in
+            if err != nil { self?.callUUID = nil; self?.inCall = false; self?.callAnswered = false }
+        })
+    }
+
+    fileprivate func callAnswerAction() {
+        inCall = true
+        callAnswered = true
+        status = "בשיחה"
+    }
+
+    fileprivate func callAudioActivated() {
+        interrupted = false
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard self.callAnswered, self.running else { return }
+            if !self.listener.engine.isRunning { try? self.listener.start() }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard self.callAnswered, self.acceptingButton else { return }
+            self.lastWheel = Date()
+            self.listener.forceStart()
+            self.talkOn = true
+            self.status = "מקליט, דבר"
+            await self.postLog("call answered, recording")
+        }
+    }
+
+    fileprivate func callEnded() {
+        let wasAnswered = callAnswered
+        callUUID = nil
+        callAnswered = false
+        inCall = false
+        if listener.capturing() { listener.forceStop() }
+        if wasAnswered && !canCancel && talkOn { talkOn = false }
+        if canCancel { cancelTurn() }
+        if !acceptingButton && wasAnswered && !canCancel && status == "מקליט, דבר" { status = "מוכן" }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            if !self.inCall && self.running { self.interrupted = false; self.setupSession() }
+        }
+    }
 
     init() {
         synth.delegate = doneDelegate
@@ -569,6 +665,8 @@ final class Core: ObservableObject {
 
     // Steering wheel (CarPlay) prev/next = push-to-talk. Debounced: some cars send two events per press.
     func wheelPressed(_ src: String = "ui") {
+        if src == "ui" && running && callUUID != nil && !callAnswered { answerFromUI(); return }
+        if src == "ui" && running && callUUID == nil && acceptingButton && !talkOn && !canCancel { ringCall(); return }
         if src == "ui" && interrupted { interrupted = false; status = "מוכן"; return }
         if !(running && acceptingButton) {
             Task { await self.postLog("remote cmd " + src + " ignored running=\(self.running) accepting=\(self.acceptingButton)") }
@@ -662,6 +760,7 @@ final class Core: ObservableObject {
     private var focusAudio = false
 
     private func enterFocus() {
+        if inCall { return }
         if focusAudio { return }
         focusAudio = true
         if voiceMode { return }
@@ -671,6 +770,7 @@ final class Core: ObservableObject {
     }
 
     private func exitFocus() {
+        if inCall { return }
         if !focusAudio { return }
         focusAudio = false
         if voiceMode { return }
@@ -680,6 +780,7 @@ final class Core: ObservableObject {
     }
 
     private func setupSession() {
+        if inCall { ensureKeepAlive(); return }
         let s = AVAudioSession.sharedInstance()
         // Voice mode: non-mixing the whole time (owns Now Playing so the car wheel reaches the app), no HFP, no session churn.
         // Otherwise: the old behaviour (mix with others while idle, so Spotify keeps the wheel).
@@ -808,6 +909,7 @@ final class Core: ObservableObject {
                     _ = try? await slack.call("chat.postMessage", ["channel": slack.channelId, "text": "APPLE-FAIL: " + turn + " " + whyFail])
                     try? FileManager.default.removeItem(at: clip)
                     playFail()
+                    endCall()
                     failures = 0
                     setupSession()
                     status = "מוכן"
@@ -825,6 +927,7 @@ final class Core: ObservableObject {
                 stage = "reply"
                 await waitForReply(since: since)
                 canCancel = false
+                endCall()
                 stage = "cleanup"
                 _ = try? await slack.call("files.delete", ["file": fileId])
                 failures = 0
@@ -884,7 +987,7 @@ final class Core: ObservableObject {
         while running && !Task.isCancelled {
             try await Task.sleep(nanoseconds: 150_000_000)
             if let u = listener.takeSegment() { acceptingButton = false; talkOn = false; exitFocus(); return u }
-            if talkOn && !listener.capturing() { talkOn = false; status = "מוכן"; exitFocus() }
+            if talkOn && !listener.capturing() { talkOn = false; status = "מוכן"; exitFocus(); endCall() }
             if !listener.engine.isRunning && !interrupted {
                 setupSession()
                 try listener.start()
@@ -1172,9 +1275,6 @@ struct ContentView: View {
                     .padding(.horizontal)
                 }
                 Spacer(minLength: 0)
-                Toggle("מצב הגה (עוצר מוזיקה)", isOn: $core.voiceMode)
-                    .foregroundColor(.white.opacity(0.85))
-                    .padding(.horizontal, 40)
                 if core.needLogin {
                     Button(action: { core.showLogin = true }) {
                         Text("התחברות לסלאק").font(.title2).bold().foregroundColor(.white)
