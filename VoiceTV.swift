@@ -571,7 +571,7 @@ final class Core: ObservableObject {
     private var callAnswered = false
     private let callController = CXCallController()
     private lazy var provider: CXProvider = {
-        let c = CXProviderConfiguration()
+        let c = CXProviderConfiguration(localizedName: "Voice")
         c.supportsVideo = false
         c.maximumCallGroups = 1
         c.maximumCallsPerCallGroup = 1
@@ -597,7 +597,8 @@ final class Core: ObservableObject {
         u.supportsDTMF = false
         status = "מצלצל, ענה מההגה"
         provider.reportNewIncomingCall(with: id, update: u) { [weak self] err in
-            let msg = err?.localizedDescription
+            let ns = err as NSError?
+            let msg = ns.map { $0.localizedDescription + " [" + $0.domain + "/" + String($0.code) + "]" }
             Task { @MainActor in
                 guard let self = self else { return }
                 if let msg = msg {
