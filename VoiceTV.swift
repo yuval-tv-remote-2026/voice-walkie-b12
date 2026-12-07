@@ -23,6 +23,7 @@ struct VoiceTVApp: App {
 
 extension Notification.Name {
     static let startListeningShortcut = Notification.Name("startListeningShortcut")
+    static let ringCallShortcut = Notification.Name("ringCallShortcut")
 }
 
 // Siri / App Shortcuts: opens the app straight into listening, hands-free.
@@ -32,6 +33,18 @@ struct StartListeningIntent: AppIntent {
     func perform() async throws -> some IntentResult {
         await MainActor.run {
             NotificationCenter.default.post(name: .startListeningShortcut, object: nil)
+        }
+        return .result()
+    }
+}
+
+// Rings the in-app call (car answer button then starts a voice turn). Runs in the background app, no unlock needed.
+struct RingCallIntent: AppIntent {
+    static var title: LocalizedStringResource = "התחל שיחה"
+    static var openAppWhenRun: Bool = false
+    func perform() async throws -> some IntentResult {
+        await MainActor.run {
+            NotificationCenter.default.post(name: .ringCallShortcut, object: nil)
         }
         return .result()
     }
@@ -47,6 +60,15 @@ struct VoiceTVShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "התחל להקשיב",
             systemImageName: "mic.fill"
+        )
+        AppShortcut(
+            intent: RingCallIntent(),
+            phrases: [
+                "Start a call in \(.applicationName)",
+                "Ring \(.applicationName)"
+            ],
+            shortTitle: "התחל שיחה",
+            systemImageName: "phone.fill"
         )
     }
 }
@@ -649,6 +671,17 @@ final class Core: ObservableObject {
                     self.ensureKeepAlive()
                     if self.running { try? self.listener.start() }
                 }
+            }
+        }
+        NotificationCenter.default.addObserver(forName: .ringCallShortcut, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self = self else { return }
+                if !self.running { self.start() }
+                for _ in 0..<40 {
+                    if self.acceptingButton { break }
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+                if self.acceptingButton && self.callUUID == nil { self.ringCall() }
             }
         }
         NotificationCenter.default.addObserver(forName: .startListeningShortcut, object: nil, queue: .main) { [weak self] _ in
