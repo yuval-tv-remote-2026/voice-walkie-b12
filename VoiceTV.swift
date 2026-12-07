@@ -13,7 +13,7 @@ let CHANNEL_NAME = "iphone-voice"
 
 @main
 struct VoiceTVApp: App {
-    @StateObject private var core = Core()
+    private let core = Core.shared
     var body: some Scene {
         WindowGroup {
             ContentView(core: core)
@@ -43,9 +43,17 @@ struct RingCallIntent: AppIntent {
     static var title: LocalizedStringResource = "התחל שיחה"
     static var openAppWhenRun: Bool = false
     func perform() async throws -> some IntentResult {
-        await MainActor.run {
-            NotificationCenter.default.post(name: .ringCallShortcut, object: nil)
-        }
+        await Core.shared.ringFromIntent()
+        return .result()
+    }
+}
+
+// Same, but brings the app to the front first. Use it in a Shortcut if the background version does not ring.
+struct RingCallOpenIntent: AppIntent {
+    static var title: LocalizedStringResource = "התחל שיחה (פותח את האפליקציה)"
+    static var openAppWhenRun: Bool = true
+    func perform() async throws -> some IntentResult {
+        await Core.shared.ringFromIntent()
         return .result()
     }
 }
@@ -69,6 +77,14 @@ struct VoiceTVShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "התחל שיחה",
             systemImageName: "phone.fill"
+        )
+        AppShortcut(
+            intent: RingCallOpenIntent(),
+            phrases: [
+                "Open and ring \(.applicationName)"
+            ],
+            shortTitle: "התחל שיחה (פותח)",
+            systemImageName: "phone.arrow.up.right.fill"
         )
     }
 }
@@ -528,6 +544,7 @@ final class CallDelegate: NSObject, CXProviderDelegate {
 
 @MainActor
 final class Core: ObservableObject {
+    static let shared = Core()
     @Published var status: String = "מוכן"
     @Published var canCancel: Bool = false
     private var cancelled = false
@@ -581,6 +598,7 @@ final class Core: ObservableObject {
     private var inCall = false { didSet { Listener.callActive = inCall } }
     private var callUUID: UUID?
     private var callAnswered = false
+    private var callReported = false
     private var autoListen = false
     private let callController = CXCallController()
     private lazy var provider: CXProvider = {
@@ -600,6 +618,7 @@ final class Core: ObservableObject {
         let id = UUID()
         callUUID = id
         callAnswered = false
+        callReported = false
         let u = CXCallUpdate()
         u.remoteHandle = CXHandle(type: .generic, value: "Voice")
         u.localizedCallerName = "Voice"
@@ -619,9 +638,27 @@ final class Core: ObservableObject {
                     self.status = "שגיאת שיחה: " + msg
                     await self.postLog("reportNewIncomingCall failed: " + msg)
                 } else {
+                    self.callReported = true
                     await self.postLog("call ringing")
                 }
             }
+        }
+    }
+
+    // Entry point for the Siri / Shortcuts intents. Works from a cold background launch:
+    // starts the loop if needed and rings right away (the mic is only needed once the call is answered).
+    func ringFromIntent() async {
+        if callUUID != nil { return }
+        if slack.token.isEmpty {
+            needLogin = true
+            status = "צריך להתחבר לסלאק"
+            return
+        }
+        if !running { start() }
+        ringCall()
+        for _ in 0..<40 {
+            if callUUID == nil || callReported { break }
+            try? await Task.sleep(nanoseconds: 250_000_000)
         }
     }
 
@@ -654,7 +691,9 @@ final class Core: ObservableObject {
             guard self.callAnswered, self.running else { return }
             if !self.listener.engine.isRunning { try? self.listener.start() }
             try? await Task.sleep(nanoseconds: 250_000_000)
-            guard self.callAnswered, self.acceptingButton else { return }
+            guard self.callAnswered else { return }
+            // Cold start: the loop may not be at the listening step yet. It starts listening itself once there.
+            guard self.acceptingButton else { self.autoListen = true; return }
             self.lastWheel = Date()
             self.listener.noSpeechLimit = 60
             self.listener.forceStart()
@@ -701,15 +740,7 @@ final class Core: ObservableObject {
             }
         }
         NotificationCenter.default.addObserver(forName: .ringCallShortcut, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                guard let self = self else { return }
-                if !self.running { self.start() }
-                for _ in 0..<40 {
-                    if self.acceptingButton { break }
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                }
-                if self.acceptingButton && self.callUUID == nil { self.ringCall() }
-            }
+            Task { @MainActor in await self?.ringFromIntent() }
         }
         NotificationCenter.default.addObserver(forName: .startListeningShortcut, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.start() }
