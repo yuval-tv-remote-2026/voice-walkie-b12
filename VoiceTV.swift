@@ -542,32 +542,32 @@ final class Core: ObservableObject {
         remoteSetup = true
         UIApplication.shared.beginReceivingRemoteControlEvents()
         let cc = MPRemoteCommandCenter.shared()
-        cc.nextTrackCommand.enabled = true
+        cc.nextTrackCommand.isEnabled = true
         cc.nextTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.wheelPressed() }
             return .success
         }
-        cc.previousTrackCommand.enabled = true
+        cc.previousTrackCommand.isEnabled = true
         cc.previousTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.wheelPressed() }
             return .success
         }
-        cc.togglePlayPauseCommand.enabled = true
+        cc.togglePlayPauseCommand.isEnabled = true
         cc.togglePlayPauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.wheelPressed() }
             return .success
         }
         // Long press on prev/next arrives on many head units as seek begin/end; the begin starts listening.
-        cc.seekForwardCommand.enabled = true
+        cc.seekForwardCommand.isEnabled = true
         cc.seekForwardCommand.addTarget { [weak self] ev in
-            if let s = ev as? MPSeekCommandEvent, s.type == .beginSeekForward {
+            if let s = ev as? MPSeekCommandEvent, s.type == .beginSeekingForward {
                 Task { @MainActor in self?.wheelPressed() }
             }
             return .success
         }
-        cc.seekBackwardCommand.enabled = true
+        cc.seekBackwardCommand.isEnabled = true
         cc.seekBackwardCommand.addTarget { [weak self] ev in
-            if let s = ev as? MPSeekCommandEvent, s.type == .beginSeekBackward {
+            if let s = ev as? MPSeekCommandEvent, s.type == .beginSeekingBackward {
                 Task { @MainActor in self?.wheelPressed() }
             }
             return .success
