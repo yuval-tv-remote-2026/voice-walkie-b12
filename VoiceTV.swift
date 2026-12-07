@@ -290,6 +290,7 @@ final class Listener: @unchecked Sendable {
     private var forceEnd = false
     private var manual = false
     private var heard = false
+    var noSpeechLimit = 8.0
 
     init() {
         NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
@@ -363,6 +364,7 @@ final class Listener: @unchecked Sendable {
         return d
     }
 
+    func hasHeard() -> Bool { lock.lock(); defer { lock.unlock() }; return heard }
     func capturing() -> Bool { lock.lock(); defer { lock.unlock() }; return speaking }
 
     // Push-to-talk (steering wheel): begin a segment immediately; normal silence rules end it.
@@ -468,7 +470,7 @@ final class Listener: @unchecked Sendable {
             speechT += dt
             write(buf)
             let noSpeech = manual && !heard
-            if (silentT >= 1.4 && !noSpeech) || speechT > 60 || forceEnd || (noSpeech && speechT >= 8) {
+            if (silentT >= 1.4 && !noSpeech) || speechT > 60 || forceEnd || (noSpeech && speechT >= noSpeechLimit) {
                 let url = outURL
                 let long = speechT >= 0.8 && (heard || forceEnd || !manual)
                 outFile = nil
@@ -569,6 +571,7 @@ final class Core: ObservableObject {
     private var inCall = false
     private var callUUID: UUID?
     private var callAnswered = false
+    private var autoListen = false
     private let callController = CXCallController()
     private lazy var provider: CXProvider = {
         let c = CXProviderConfiguration(localizedName: "Voice")
@@ -643,6 +646,7 @@ final class Core: ObservableObject {
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard self.callAnswered, self.acceptingButton else { return }
             self.lastWheel = Date()
+            self.listener.noSpeechLimit = 60
             self.listener.forceStart()
             self.talkOn = true
             self.status = "מקליט, דבר"
@@ -652,10 +656,14 @@ final class Core: ObservableObject {
 
     fileprivate func callEnded() {
         let wasAnswered = callAnswered
+        autoListen = false
+        listener.noSpeechLimit = 8
         callUUID = nil
         callAnswered = false
         inCall = false
-        if listener.capturing() { listener.forceStop() }
+        if listener.capturing() {
+            if listener.hasHeard() { listener.forceStop() } else { listener.disable(); talkOn = false; status = "מוכן" }
+        }
         if wasAnswered && !canCancel && talkOn { talkOn = false }
         if canCancel { cancelTurn() }
         if !acceptingButton && wasAnswered && !canCancel && status == "מקליט, דבר" { status = "מוכן" }
@@ -951,7 +959,7 @@ final class Core: ObservableObject {
                     _ = try? await slack.call("chat.postMessage", ["channel": slack.channelId, "text": "APPLE-FAIL: " + turn + " " + whyFail])
                     try? FileManager.default.removeItem(at: clip)
                     playFail()
-                    endCall()
+                    if callAnswered { autoListen = true }
                     failures = 0
                     setupSession()
                     status = "מוכן"
@@ -969,7 +977,7 @@ final class Core: ObservableObject {
                 stage = "reply"
                 await waitForReply(since: since)
                 canCancel = false
-                endCall()
+                if callAnswered { autoListen = true }
                 stage = "cleanup"
                 _ = try? await slack.call("files.delete", ["file": fileId])
                 failures = 0
@@ -1026,10 +1034,28 @@ final class Core: ObservableObject {
         // press (wheel or on-screen -> wheelPressed -> listener.forceStart); silence still ends them.
         status = "מוכן"
         acceptingButton = true
+        if autoListen && callAnswered && inCall {
+            autoListen = false
+            lastWheel = Date()
+            listener.noSpeechLimit = 60
+            listener.forceStart()
+            talkOn = true
+            status = "מקליט, דבר"
+        }
         while running && !Task.isCancelled {
             try await Task.sleep(nanoseconds: 150_000_000)
             if let u = listener.takeSegment() { acceptingButton = false; talkOn = false; exitFocus(); return u }
-            if talkOn && !listener.capturing() { talkOn = false; status = "מוכן"; exitFocus(); endCall() }
+            if talkOn && !listener.capturing() {
+                talkOn = false; status = "מוכן"; exitFocus()
+                if inCall {
+                    // Idle timeout during a call: short chime, then hang up.
+                    playFail()
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 900_000_000)
+                        self.endCall()
+                    }
+                }
+            }
             if !listener.engine.isRunning && !interrupted {
                 setupSession()
                 try listener.start()
