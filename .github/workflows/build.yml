@@ -27,6 +27,6 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest
-          name: Latest build
+          tag_name: diag
+          name: Wheel diagnostic build
           files: VoiceTV.ipa
