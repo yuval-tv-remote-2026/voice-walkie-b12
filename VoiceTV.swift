@@ -331,22 +331,21 @@ final class Listener: @unchecked Sendable {
     // Push-to-talk (steering wheel): begin a segment immediately; normal silence rules end it.
     func forceStart() {
         lock.lock(); defer { lock.unlock() }
-        if !enabled { resetLocked(deleteFile: true); enabled = true; enabledSince = Date().addingTimeInterval(-1); peakDb = -140 }
+        if !enabled { resetLocked(deleteFile: true); enabled = true; enabledSince = Date().addingTimeInterval(-1) }
         if speaking { return }
-        let sr = tapFormat?.sampleRate ?? 48000
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("turn-" + UUID().uuidString + ".wav")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("turn-" + UUID().uuidString + ".m4a")
         let settings: [String: Any] = [
-            AVFormatIDKey: Int(kAudioFormatLinearPCM),
-            AVSampleRateKey: sr,
+            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+            AVSampleRateKey: 16000,
             AVNumberOfChannelsKey: 1,
-            AVLinearPCMBitDepthKey: 16,
-            AVLinearPCMIsFloatKey: false,
-            AVLinearPCMIsBigEndianKey: false
+            AVEncoderBitRateKey: 32000
         ]
-        guard let f = try? AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false) else { return }
-        outFile = f; outURL = url
+        let srcFormat = preroll.last?.format ?? engine.inputNode.outputFormat(forBus: 0)
+        guard let f = try? AVAudioFile(forWriting: url, settings: settings),
+              let c = AVAudioConverter(from: srcFormat, to: f.processingFormat) else { return }
+        outFile = f; outURL = url; converter = c
         speaking = true
-        speechT = 0; aboveT = 0; silentT = 0; segPeak = -140
+        speechT = 0; aboveT = 0; silentT = 0
         for p in preroll { write(p) }
         preroll.removeAll()
     }
@@ -557,19 +556,15 @@ final class Core: ObservableObject {
             Task { @MainActor in self?.wheelPressed() }
             return .success
         }
-        // Long press on prev/next arrives on many head units as seek begin/end; the begin starts listening.
+        // Long press on prev/next arrives on many head units as seek begin/end events; debounce collapses bursts, so hold-to-talk emerges naturally.
         cc.seekForwardCommand.isEnabled = true
-        cc.seekForwardCommand.addTarget { [weak self] ev in
-            if let s = ev as? MPSeekCommandEvent, s.type == .beginSeekingForward {
-                Task { @MainActor in self?.wheelPressed() }
-            }
+        cc.seekForwardCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.wheelPressed() }
             return .success
         }
         cc.seekBackwardCommand.isEnabled = true
-        cc.seekBackwardCommand.addTarget { [weak self] ev in
-            if let s = ev as? MPSeekCommandEvent, s.type == .beginSeekingBackward {
-                Task { @MainActor in self?.wheelPressed() }
-            }
+        cc.seekBackwardCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.wheelPressed() }
             return .success
         }
     }
