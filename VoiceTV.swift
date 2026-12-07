@@ -497,23 +497,24 @@ final class Listener: @unchecked Sendable {
 final class CallDelegate: NSObject, CXProviderDelegate {
     weak var core: Core?
     init(core: Core) { self.core = core }
-    func providerDidReset(_ provider: CXProvider) {
+    nonisolated func providerDidReset(_ provider: CXProvider) {
         Task { @MainActor in self.core?.callEnded() }
     }
-    func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
-        core?.callAnswerAction()
+    nonisolated func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
+        Task { @MainActor in self.core?.callAnswerAction() }
         action.fulfill()
     }
-    func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
+    nonisolated func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
         Task { @MainActor in self.core?.callEnded() }
         action.fulfill()
     }
-    func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
+    nonisolated func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
         Task { @MainActor in self.core?.callAudioActivated() }
     }
-    func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {}
+    nonisolated func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {}
 }
 
+@MainActor
 final class Core: ObservableObject {
     @Published var status: String = "מוכן"
     @Published var canCancel: Bool = false
@@ -596,13 +597,16 @@ final class Core: ObservableObject {
         u.supportsDTMF = false
         status = "מצלצל, ענה מההגה"
         provider.reportNewIncomingCall(with: id, update: u) { [weak self] err in
-            guard let self = self else { return }
-            if let err = err {
-                self.callUUID = nil
-                self.status = "שגיאת שיחה: " + err.localizedDescription
-                Task { await self.postLog("reportNewIncomingCall failed: " + err.localizedDescription) }
-            } else {
-                Task { await self.postLog("call ringing") }
+            let msg = err?.localizedDescription
+            Task { @MainActor in
+                guard let self = self else { return }
+                if let msg = msg {
+                    self.callUUID = nil
+                    self.status = "שגיאת שיחה: " + msg
+                    await self.postLog("reportNewIncomingCall failed: " + msg)
+                } else {
+                    await self.postLog("call ringing")
+                }
             }
         }
     }
@@ -615,7 +619,10 @@ final class Core: ObservableObject {
     func endCall() {
         guard let id = callUUID else { return }
         callController.request(CXTransaction(action: CXEndCallAction(call: id)), completion: { [weak self] err in
-            if err != nil { self?.callUUID = nil; self?.inCall = false; self?.callAnswered = false }
+            let failed = err != nil
+            Task { @MainActor in
+                if failed { self?.callUUID = nil; self?.inCall = false; self?.callAnswered = false }
+            }
         })
     }
 
@@ -627,6 +634,7 @@ final class Core: ObservableObject {
 
     fileprivate func callAudioActivated() {
         interrupted = false
+        if callUUID != nil { inCall = true; callAnswered = true }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 350_000_000)
             guard self.callAnswered, self.running else { return }
