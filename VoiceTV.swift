@@ -531,6 +531,7 @@ final class Core: ObservableObject {
             listener.forceStop()
             status = "מעבד"
         } else {
+            enterFocus()
             listener.forceStart()
             status = "מקליט, דבר"
         }
@@ -577,6 +578,7 @@ final class Core: ObservableObject {
     }
 
     func stop() {
+        exitFocus()
         running = false
         loopTask?.cancel()
         loopTask = nil
@@ -601,9 +603,31 @@ final class Core: ObservableObject {
         start()
     }
 
+    // focusAudio: while true our session is non-mixing, so other audio (music) is paused.
+    // While false we mix at full volume (no ducking). Enter/exit through the helpers below so
+    // other apps get a proper interruption begin/end and can resume afterwards.
+    private var focusAudio = false
+
+    private func enterFocus() {
+        if focusAudio { return }
+        focusAudio = true
+        let s = AVAudioSession.sharedInstance()
+        try? s.setActive(false)
+        setupSession()
+    }
+
+    private func exitFocus() {
+        if !focusAudio { return }
+        focusAudio = false
+        let s = AVAudioSession.sharedInstance()
+        try? s.setActive(false, options: .notifyOthersOnDeactivation)
+        setupSession()
+    }
+
     private func setupSession() {
         let s = AVAudioSession.sharedInstance()
-        let opts: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker, .mixWithOthers, .duckOthers]
+        var opts: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
+        if !focusAudio { opts.insert(.mixWithOthers) }
         if s.category != .playAndRecord || s.categoryOptions != opts {
             try? s.setCategory(.playAndRecord, mode: .default, options: opts)
         }
@@ -630,6 +654,8 @@ final class Core: ObservableObject {
     private var logCount = 0
 
     private func playFile(_ url: URL) async {
+        enterFocus()
+        defer { exitFocus() }
         do {
             let sess = AVAudioSession.sharedInstance()
             var activated = false
@@ -787,7 +813,7 @@ final class Core: ObservableObject {
         acceptingButton = true
         while running && !Task.isCancelled {
             try await Task.sleep(nanoseconds: 150_000_000)
-            if let u = listener.takeSegment() { acceptingButton = false; return u }
+            if let u = listener.takeSegment() { acceptingButton = false; exitFocus(); return u }
             if !listener.engine.isRunning {
                 setupSession()
                 try listener.start()
