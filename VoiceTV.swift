@@ -447,7 +447,7 @@ final class Listener: @unchecked Sendable {
             let noSpeech = manual && !heard
             if (silentT >= 1.4 && !noSpeech) || speechT > 60 || forceEnd || (noSpeech && speechT >= 8) {
                 let url = outURL
-                let long = speechT >= 0.8 && !noSpeech
+                let long = speechT >= 0.8 && (heard || forceEnd || !manual)
                 outFile = nil
                 converter = nil
                 speaking = false
@@ -500,6 +500,8 @@ final class Core: ObservableObject {
     private func applyMode() {
         guard running else { return }
         let s = AVAudioSession.sharedInstance()
+        interrupted = false
+        listener.shutdown()
         try? s.setActive(false, options: .notifyOthersOnDeactivation)
         if !voiceMode {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -511,6 +513,7 @@ final class Core: ObservableObject {
     private var acceptingButton = false
     private var lastWheel = Date.distantPast
     private var remoteSetup = false
+    private var interrupted = false
 
     // Silent looping audio keeps the audio session active so iOS does not suspend the app in the background.
     private func ensureKeepAlive() {
@@ -540,9 +543,13 @@ final class Core: ObservableObject {
         NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             guard let self = self else { return }
             let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt ?? 0
+            if AVAudioSession.InterruptionType(rawValue: raw) == .began {
+                Task { @MainActor in self.interrupted = true }
+            }
             if AVAudioSession.InterruptionType(rawValue: raw) == .ended {
                 try? AVAudioSession.sharedInstance().setActive(true)
                 Task { @MainActor in
+                    self.interrupted = false
                     self.ensureKeepAlive()
                     if self.running { try? self.listener.start() }
                 }
@@ -555,13 +562,17 @@ final class Core: ObservableObject {
             Task { @MainActor in
                 guard let self = self else { return }
                 if !self.running && !self.needLogin && self.slack.token.count > 0 { self.start() }
+                if self.running && self.interrupted { self.interrupted = false }
             }
         }
     }
 
     // Steering wheel (CarPlay) prev/next = push-to-talk. Debounced: some cars send two events per press.
     func wheelPressed(_ src: String = "ui") {
-        Task { await self.postLog("remote cmd " + src + " running=\(self.running) accepting=\(self.acceptingButton)") }
+        if src == "ui" && interrupted { interrupted = false; status = "מוכן"; return }
+        if !(running && acceptingButton) {
+            Task { await self.postLog("remote cmd " + src + " ignored running=\(self.running) accepting=\(self.acceptingButton)") }
+        }
         if running && !acceptingButton && canCancel { cancelTurn(); return }
         guard running, acceptingButton else { return }
         let now = Date()
@@ -600,16 +611,6 @@ final class Core: ObservableObject {
             return .success
         }
         // Long press on prev/next arrives on many head units as seek begin/end events; debounce collapses bursts, so hold-to-talk emerges naturally.
-        cc.playCommand.isEnabled = true
-        cc.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.wheelPressed("play") }
-            return .success
-        }
-        cc.pauseCommand.isEnabled = true
-        cc.pauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.wheelPressed("pause") }
-            return .success
-        }
         cc.seekForwardCommand.isEnabled = true
         cc.seekForwardCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.wheelPressed("seekF") }
@@ -701,12 +702,8 @@ final class Core: ObservableObject {
                 MPNowPlayingInfoPropertyPlaybackRate: 1.0
             ]
             MPNowPlayingInfoCenter.default().playbackState = .playing
-        } else if MPNowPlayingInfoCenter.default().nowPlayingInfo == nil {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = [
-                MPMediaItemPropertyTitle: "Voice",
-                MPMediaItemPropertyArtist: "Voice",
-                MPNowPlayingInfoPropertyPlaybackRate: 1.0
-            ]
+        } else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         }
     }
 
@@ -867,6 +864,10 @@ final class Core: ObservableObject {
 
     // Mic stays open continuously (one engine); turns are cut from it by level.
     private func recordTurn() async throws -> URL? {
+        while interrupted && running && !Task.isCancelled {
+            status = "מושהה, לחץ על המיקרופון"
+            try await Task.sleep(nanoseconds: 300_000_000)
+        }
         if !listener.engine.isRunning {
             setupSession()
             do { try listener.start() } catch {
@@ -884,7 +885,7 @@ final class Core: ObservableObject {
             try await Task.sleep(nanoseconds: 150_000_000)
             if let u = listener.takeSegment() { acceptingButton = false; talkOn = false; exitFocus(); return u }
             if talkOn && !listener.capturing() { talkOn = false; status = "מוכן"; exitFocus() }
-            if !listener.engine.isRunning {
+            if !listener.engine.isRunning && !interrupted {
                 setupSession()
                 try listener.start()
             }
