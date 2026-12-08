@@ -219,7 +219,24 @@ final class Slack {
             "oldest": String(format: "%.6f", since),
             "limit": "15"
         ])
-        guard (r["ok"] as? Bool) == true, let msgs = r["messages"] as? [[String: Any]] else { return nil }
+        guard (r["ok"] as? Bool) == true, let top = r["messages"] as? [[String: Any]] else { return nil }
+        // Replies posted inside a thread under one of our messages do not show in channel history: read them too.
+        var msgs = top
+        var threads = 0
+        for m in top where ((m["reply_count"] as? Int) ?? 0) > 0 && threads < 3 {
+            guard let pts = m["ts"] as? String else { continue }
+            threads += 1
+            let rr = try? await call("conversations.replies", [
+                "channel": channelId,
+                "ts": pts,
+                "oldest": String(format: "%.6f", since),
+                "limit": "15"
+            ])
+            if let rm = rr?["messages"] as? [[String: Any]] {
+                for x in rm where (x["ts"] as? String) != pts { msgs.append(x) }
+            }
+        }
+        msgs.sort { (Double($0["ts"] as? String ?? "0") ?? 0) > (Double($1["ts"] as? String ?? "0") ?? 0) }
         for m in msgs.reversed() {
             let user = (m["user"] as? String) ?? ""
             let isBot = m["bot_id"] != nil
@@ -308,12 +325,14 @@ final class Listener: @unchecked Sendable {
     private var heard = false
     var noSpeechLimit = 8.0
     static var callActive = false
+    // True while a call is ringing or answered but CallKit has not yet activated the audio session: do not touch the mic.
+    static var holdOff = false
     private var dbWin: [Float] = []
     private var dtWin: [Double] = []
 
     init() {
         NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] _ in
-            guard let self = self, self.wanted else { return }
+            guard let self = self, self.wanted, !Listener.holdOff else { return }
             if !Listener.callActive { try? AVAudioSession.sharedInstance().setActive(true) }
             try? self.start()
         }
@@ -322,6 +341,7 @@ final class Listener: @unchecked Sendable {
     var wanted = false
 
     func start() throws {
+        if Listener.holdOff { throw NSError(domain: "mic", code: 5, userInfo: [NSLocalizedDescriptionKey: "ממתין לשיחה"]) }
         var last: Error?
         // Inside a call CallKit owns the session: never activate it ourselves, just wait and retry.
         let tries = Listener.callActive ? 8 : 3
@@ -602,7 +622,16 @@ final class Core: ObservableObject {
     // MARK: CallKit. The on-screen button rings an incoming "call"; the car's answer button starts a turn,
     // hang-up ends it. While the call is active iOS pauses Spotify and resumes it when the call ends.
     private var inCall = false { didSet { Listener.callActive = inCall } }
-    private var callUUID: UUID?
+    private var callUUID: UUID? { didSet { updateHold() } }
+    private var callAudioLive = false { didSet { updateHold() } }
+    private func updateHold() { Listener.holdOff = (callUUID != nil && !callAudioLive) }
+    private var lastRouteWake = Date.distantPast
+    private func routeDesc() -> String {
+        let s = AVAudioSession.sharedInstance()
+        let ins = s.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ",")
+        let outs = s.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
+        return "in=[" + ins + "] out=[" + outs + "] cat=" + s.category.rawValue + " mode=" + s.mode.rawValue + " opts=" + String(s.categoryOptions.rawValue) + " call=" + (callUUID == nil ? "none" : (callAudioLive ? "live" : (callAnswered ? "answered" : "ringing")))
+    }
     private var callAnswered = false
     private var callReported = false
     private var autoListen = false
@@ -622,6 +651,7 @@ final class Core: ObservableObject {
     func ringCall() {
         guard callUUID == nil else { return }
         let id = UUID()
+        callAudioLive = false
         callUUID = id
         callAnswered = false
         callReported = false
@@ -684,12 +714,16 @@ final class Core: ObservableObject {
     }
 
     fileprivate func callAnswerAction() {
+        // Car/Bluetooth hands-free needs .allowBluetooth for the mic; a call must not mix. Set before CallKit activates the session.
+        try? AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker])
         inCall = true
         callAnswered = true
         status = "בשיחה"
     }
 
     fileprivate func callAudioActivated() {
+        callAudioLive = true
+        Task { await self.postLog("audio active " + self.routeDesc()) }
         interrupted = false
         if callUUID != nil { inCall = true; callAnswered = true }
         Task { @MainActor in
@@ -714,6 +748,7 @@ final class Core: ObservableObject {
         autoListen = false
         listener.noSpeechLimit = 8
         callUUID = nil
+        callAudioLive = false
         callAnswered = false
         inCall = false
         if listener.capturing() {
@@ -743,6 +778,15 @@ final class Core: ObservableObject {
                     self.ensureKeepAlive()
                     if self.running { try? self.listener.start() }
                 }
+            }
+        }
+        NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self = self, self.running, self.callAnswered, self.callAudioLive, !self.listener.engine.isRunning else { return }
+                if Date().timeIntervalSince(self.lastRouteWake) < 1.0 { return }
+                self.lastRouteWake = Date()
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                if !self.listener.engine.isRunning { try? self.listener.start() }
             }
         }
         NotificationCenter.default.addObserver(forName: .ringCallShortcut, object: nil, queue: .main) { [weak self] _ in
@@ -1040,7 +1084,7 @@ final class Core: ObservableObject {
                 if (failures == 1 || failures % 20 == 0) && Date().timeIntervalSince(lastLog) > 20 {
                     lastLog = Date()
                     let bg = UIApplication.shared.applicationState == .background ? "bg" : "fg"
-                    let msg = "IPHONE-VOICE log: stage=" + stage + " " + bg + " err=" + ns.domain + "/" + String(ns.code) + " " + error.localizedDescription
+                    let msg = "IPHONE-VOICE log: stage=" + stage + " " + bg + " err=" + ns.domain + "/" + String(ns.code) + " " + error.localizedDescription + " " + routeDesc()
                     _ = try? await slack.call("chat.postMessage", ["channel": slack.channelId, "text": msg])
                 }
                 if failures == 1 || failures % 5 == 0 { await say("שגיאה") }
@@ -1066,6 +1110,9 @@ final class Core: ObservableObject {
     private func recordTurn() async throws -> URL? {
         while interrupted && running && !Task.isCancelled {
             status = "מושהה, לחץ על המיקרופון"
+            try await Task.sleep(nanoseconds: 300_000_000)
+        }
+        while Listener.holdOff && running && !Task.isCancelled {
             try await Task.sleep(nanoseconds: 300_000_000)
         }
         if !listener.engine.isRunning {
@@ -1103,7 +1150,7 @@ final class Core: ObservableObject {
                     }
                 }
             }
-            if !listener.engine.isRunning && !interrupted {
+            if !listener.engine.isRunning && !interrupted && !Listener.holdOff {
                 setupSession()
                 try listener.start()
             }
