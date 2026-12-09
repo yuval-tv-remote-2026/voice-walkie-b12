@@ -340,13 +340,17 @@ final class Listener: @unchecked Sendable {
 
     var wanted = false
 
+    static var lastInfo = ""
+
     func start() throws {
         if Listener.holdOff { throw NSError(domain: "mic", code: 5, userInfo: [NSLocalizedDescriptionKey: "ממתין לשיחה"]) }
         var last: Error?
         // Inside a call CallKit owns the session: never activate it ourselves, just wait and retry.
-        let tries = Listener.callActive ? 8 : 3
-        for _ in 0..<tries {
-            do { try startOnce(); return } catch {
+        // In a call every retry tries the next way of opening the mic (voice processing is the call path for CarPlay/car audio).
+        let tries = Listener.callActive ? 9 : 3
+        for i in 0..<tries {
+            let rung = Listener.callActive ? (i % 3) : 2
+            do { try startOnce(rung: rung); return } catch {
                 last = error
                 if !Listener.callActive { try? AVAudioSession.sharedInstance().setActive(true) }
                 Thread.sleep(forTimeInterval: Listener.callActive ? 0.5 : 0.4)
@@ -355,32 +359,40 @@ final class Listener: @unchecked Sendable {
         throw last ?? NSError(domain: "mic", code: 3)
     }
 
-    private func startOnce() throws {
+    // rung 0: voice processing on, full graph. rung 1: voice processing on, input only. rung 2: plain engine (phone mic).
+    private func startOnce(rung: Int) throws {
         wanted = true
-        var input = engine.inputNode
-        if tapInstalled { input.removeTap(onBus: 0); tapInstalled = false }
+        if tapInstalled { engine.inputNode.removeTap(onBus: 0); tapInstalled = false }
         if engine.isRunning { engine.stop() }
-        var f = input.outputFormat(forBus: 0)
-        if !(f.sampleRate > 0 && f.channelCount > 0) {
-            // Engine made before the audio session was live keeps a dead input: build a fresh one.
-            engine = AVAudioEngine()
-            input = engine.inputNode
-            f = input.outputFormat(forBus: 0)
+        // A fresh engine each time: voice processing can only be toggled on a clean one.
+        engine = AVAudioEngine()
+        let input = engine.inputNode
+        var vp = "off"
+        if rung < 2 {
+            do { try input.setVoiceProcessingEnabled(true); vp = "on" } catch { vp = "err" + String((error as NSError).code) }
         }
+        let f = input.outputFormat(forBus: 0)
+        let of = engine.outputNode.outputFormat(forBus: 0)
+        Listener.lastInfo = "rung=" + String(rung) + " vp=" + vp + " inFmt=" + String(Int(f.sampleRate)) + "/" + String(f.channelCount) + " outFmt=" + String(Int(of.sampleRate)) + "/" + String(of.channelCount)
         guard f.sampleRate > 0, f.channelCount > 0 else {
             throw NSError(domain: "mic", code: 1, userInfo: [NSLocalizedDescriptionKey: "המיקרופון לא זמין"])
         }
-        // A complete graph (input -> muted mixer -> output) avoids engine start failures.
-        let mixer = engine.mainMixerNode
-        mixer.outputVolume = 0
-        engine.disconnectNodeOutput(input)
-        engine.connect(input, to: mixer, format: f)
-        input.installTap(onBus: 0, bufferSize: 4096, format: f) { [weak self] buf, _ in self?.process(buf) }
+        if rung != 1 {
+            // A complete graph (input -> muted mixer -> output) avoids engine start failures.
+            let mixer = engine.mainMixerNode
+            mixer.outputVolume = 0
+            engine.disconnectNodeOutput(input)
+            engine.connect(input, to: mixer, format: f)
+            input.installTap(onBus: 0, bufferSize: 4096, format: f) { [weak self] buf, _ in self?.process(buf) }
+        } else {
+            input.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buf, _ in self?.process(buf) }
+        }
         tapInstalled = true
         lock.lock(); lastBufferTime = Date(); lock.unlock()
         engine.prepare()
         do { try engine.start() } catch {
             let ns = error as NSError
+            if tapInstalled { engine.inputNode.removeTap(onBus: 0); tapInstalled = false }
             engine.stop()
             engine.reset()
             throw NSError(domain: "mic", code: 2, userInfo: [NSLocalizedDescriptionKey: "המיקרופון לא התחיל: " + String(ns.code)])
@@ -715,7 +727,7 @@ final class Core: ObservableObject {
 
     fileprivate func callAnswerAction() {
         // Car/Bluetooth hands-free needs .allowBluetooth for the mic; a call must not mix. Set before CallKit activates the session.
-        try? AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .default, options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker])
+        try? AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker])
         inCall = true
         callAnswered = true
         status = "בשיחה"
@@ -730,6 +742,7 @@ final class Core: ObservableObject {
             try? await Task.sleep(nanoseconds: 350_000_000)
             guard self.callAnswered, self.running else { return }
             if !self.listener.engine.isRunning { try? self.listener.start() }
+            await self.postLog("mic " + (self.listener.engine.isRunning ? "running " : "NOT running ") + Listener.lastInfo + " " + self.routeDesc())
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard self.callAnswered else { return }
             // Cold start: the loop may not be at the listening step yet. It starts listening itself once there.
@@ -1084,7 +1097,7 @@ final class Core: ObservableObject {
                 if (failures == 1 || failures % 20 == 0) && Date().timeIntervalSince(lastLog) > 20 {
                     lastLog = Date()
                     let bg = UIApplication.shared.applicationState == .background ? "bg" : "fg"
-                    let msg = "IPHONE-VOICE log: stage=" + stage + " " + bg + " err=" + ns.domain + "/" + String(ns.code) + " " + error.localizedDescription + " " + routeDesc()
+                    let msg = "IPHONE-VOICE log: stage=" + stage + " " + bg + " err=" + ns.domain + "/" + String(ns.code) + " " + error.localizedDescription + " " + routeDesc() + " " + Listener.lastInfo
                     _ = try? await slack.call("chat.postMessage", ["channel": slack.channelId, "text": msg])
                 }
                 if failures == 1 || failures % 5 == 0 { await say("שגיאה") }
