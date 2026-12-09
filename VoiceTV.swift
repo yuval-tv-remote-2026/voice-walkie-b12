@@ -342,6 +342,32 @@ final class Listener: @unchecked Sendable {
 
     static var lastInfo = ""
 
+    // Voice processing is only tried on car / Bluetooth routes. On the phone mic it can hang the start.
+    static func carRoute() -> Bool {
+        let r = AVAudioSession.sharedInstance().currentRoute
+        let types: [AVAudioSession.Port] = [.carAudio, .bluetoothHFP, .bluetoothA2DP, .bluetoothLE]
+        return (r.inputs + r.outputs).contains { types.contains($0.portType) }
+    }
+
+    // Starts the mic off the main thread and gives up waiting after the timeout, so a hang cannot freeze the app.
+    func startGuarded(timeout: Double) async -> Bool {
+        final class Gate: @unchecked Sendable {
+            let lock = NSLock(); var done = false
+            func first() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
+        }
+        return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            let gate = Gate()
+            DispatchQueue.global().async {
+                var ok = false
+                do { try self.start(); ok = true } catch {}
+                if gate.first() { cont.resume(returning: ok) }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                if gate.first() { cont.resume(returning: false) }
+            }
+        }
+    }
+
     func start() throws {
         if Listener.holdOff { throw NSError(domain: "mic", code: 5, userInfo: [NSLocalizedDescriptionKey: "ממתין לשיחה"]) }
         var last: Error?
@@ -349,7 +375,7 @@ final class Listener: @unchecked Sendable {
         // In a call every retry tries the next way of opening the mic (voice processing is the call path for CarPlay/car audio).
         let tries = Listener.callActive ? 9 : 3
         for i in 0..<tries {
-            let rung = Listener.callActive ? (i % 3) : 2
+            let rung = (Listener.callActive && Listener.carRoute()) ? (i % 3) : 2
             do { try startOnce(rung: rung); return } catch {
                 last = error
                 if !Listener.callActive { try? AVAudioSession.sharedInstance().setActive(true) }
@@ -741,7 +767,11 @@ final class Core: ObservableObject {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 350_000_000)
             guard self.callAnswered, self.running else { return }
-            if !self.listener.engine.isRunning { try? self.listener.start() }
+            if !self.listener.engine.isRunning {
+                await self.postLog("mic start begin car=" + String(Listener.carRoute()))
+                let ok = await self.listener.startGuarded(timeout: 6)
+                await self.postLog("mic start end ok=" + String(ok))
+            }
             await self.postLog("mic " + (self.listener.engine.isRunning ? "running " : "NOT running ") + Listener.lastInfo + " " + self.routeDesc())
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard self.callAnswered else { return }
